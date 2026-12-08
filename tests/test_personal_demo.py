@@ -67,7 +67,7 @@ def personal_model(tmp_path):
     return model_path
 
 
-def test_predict_personal_demo_returns_all_three_probabilities(
+def test_predict_personal_demo_uses_anger_for_the_old_negative_model_class(
     monkeypatch, tmp_path, personal_model
 ):
     monkeypatch.setattr(
@@ -78,7 +78,7 @@ def test_predict_personal_demo_returns_all_three_probabilities(
     result = predict_personal_demo(tmp_path / "clip.wav", personal_model)
 
     assert result["status"] == "ok"
-    assert set(result["scores"]) == {"positive", "negative", "calm"}
+    assert set(result["scores"]) == {"positive", "angry", "calm"}
     assert abs(sum(result["scores"].values()) - 1.0) < 1e-6
     assert result["emotion"] in result["scores"]
     assert result["model_version"] == "personal-three-emotion-v1"
@@ -127,7 +127,7 @@ def test_add_training_audio_copies_valid_clip_and_counts_each_label(tmp_path, wa
 
     counts = add_training_audio(source, "positive", tmp_path / "recordings")
 
-    assert counts == {"positive": 1, "negative": 0, "calm": 0}
+    assert counts == {"positive": 1, "calm": 0, "angry": 0, "sad": 0}
     assert list((tmp_path / "recordings" / "positive").glob("*.wav"))
 
 
@@ -142,8 +142,9 @@ def test_add_training_audio_rejects_silent_clip_without_storing_or_counting(
 
     assert training_counts(recordings_root) == {
         "positive": 0,
-        "negative": 0,
         "calm": 0,
+        "angry": 0,
+        "sad": 0,
     }
     assert not recordings_root.exists()
 
@@ -159,8 +160,9 @@ def test_add_training_audio_rejects_too_short_clip_without_storing_or_counting(
 
     assert training_counts(recordings_root) == {
         "positive": 0,
-        "negative": 0,
         "calm": 0,
+        "angry": 0,
+        "sad": 0,
     }
     assert not recordings_root.exists()
 
@@ -173,19 +175,21 @@ def test_undo_last_manual_training_audio_removes_only_the_latest_manual_clip(
     second_clip = wav_factory("second.wav", np.full(16_000, 0.2, dtype=np.float32))
 
     add_manual_training_audio(first_clip, "positive", recordings_root)
-    add_manual_training_audio(second_clip, "negative", recordings_root)
+    added = add_manual_training_audio(second_clip, "sad", recordings_root)
+    assert added == {"positive": 1, "calm": 0, "angry": 0, "sad": 1}
+    assert len(list((recordings_root / "sad").glob("*.wav"))) == 1
     counts = undo_last_manual_training_audio(recordings_root)
 
-    assert counts == {"positive": 1, "negative": 0, "calm": 0}
+    assert counts == {"positive": 1, "calm": 0, "angry": 0, "sad": 0}
     assert len(list((recordings_root / "positive").glob("*.wav"))) == 1
-    assert not list((recordings_root / "negative").glob("*.wav"))
+    assert not list((recordings_root / "sad").glob("*.wav"))
     history_path = (
         tmp_path / "data" / "processed" / "personal_demo" / "manual_addition_history.json"
     )
     assert len(json.loads(history_path.read_text(encoding="utf-8"))) == 1
 
 
-def test_trains_with_two_clips_per_label_and_reports_same_speaker_metrics(
+def test_training_remains_available_while_sadness_has_only_one_recording(
     monkeypatch, tmp_path
 ):
     root = tmp_path / "recordings"
@@ -194,6 +198,8 @@ def test_trains_with_two_clips_per_label_and_reports_same_speaker_metrics(
             path = root / label / f"{index}.wav"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
+    (root / "sad").mkdir()
+    (root / "sad" / "0.wav").touch()
     monkeypatch.setattr(
         "speech_emotion.personal_demo.features_for_path",
         lambda path: pd.Series(
@@ -207,15 +213,16 @@ def test_trains_with_two_clips_per_label_and_reports_same_speaker_metrics(
     result = train_personal_demo(root, tmp_path / "personal.joblib")
 
     assert result["same_speaker_test_count"] == 3
+    assert set(result["trained_labels"]) == {"positive", "calm", "angry"}
     assert isinstance(result["same_speaker_accuracy"], float)
     assert (tmp_path / "personal.joblib").exists()
 
 
-def test_training_writes_readable_metadata_with_model_labels_and_split(
+def test_four_class_training_includes_legacy_anger_and_predicts_sadness(
     monkeypatch, tmp_path
 ):
     recordings_root = tmp_path / "data" / "raw" / "personal_demo"
-    for label in ("positive", "negative", "calm"):
+    for label in ("positive", "negative", "calm", "sad"):
         for index in range(2):
             path = recordings_root / label / f"{index}.wav"
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,11 +233,17 @@ def test_training_writes_readable_metadata_with_model_labels_and_split(
             {
                 "f1": float(path.parent.name == "positive"),
                 "f2": float(path.parent.name == "negative"),
+                "f3": float(path.parent.name == "sad"),
             }
         ),
     )
 
-    train_personal_demo(recordings_root, tmp_path / "personal.joblib")
+    model_path = tmp_path / "personal.joblib"
+    metrics = train_personal_demo(recordings_root, model_path)
+    assert metrics["same_speaker_train_count"] == metrics["same_speaker_test_count"] == 4
+    prediction = predict_personal_demo(recordings_root / "sad" / "0.wav", model_path)
+    assert prediction["emotion"] == "sad"
+    assert set(prediction["scores"]) == {"positive", "calm", "angry", "sad"}
 
     metadata_path = (
         tmp_path
@@ -240,18 +253,20 @@ def test_training_writes_readable_metadata_with_model_labels_and_split(
         / "training_metadata.json"
     )
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    assert metadata["model_version"] == "personal-three-emotion-v1"
-    assert metadata["labels"] == ["calm", "negative", "positive"]
+    assert metadata["model_version"] == "personal-four-emotion-v1"
+    assert metadata["labels"] == ["angry", "calm", "positive", "sad"]
     assert metadata["split_paths"] == {
         "train": [
             str(recordings_root / "positive" / "1.wav"),
-            str(recordings_root / "negative" / "1.wav"),
             str(recordings_root / "calm" / "1.wav"),
+            str(recordings_root / "negative" / "1.wav"),
+            str(recordings_root / "sad" / "1.wav"),
         ],
         "test": [
             str(recordings_root / "positive" / "0.wav"),
-            str(recordings_root / "negative" / "0.wav"),
             str(recordings_root / "calm" / "0.wav"),
+            str(recordings_root / "negative" / "0.wav"),
+            str(recordings_root / "sad" / "0.wav"),
         ],
     }
 
@@ -300,10 +315,11 @@ def test_corrected_analysis_is_stored_with_its_label_and_retrains(
         tmp_path / "models" / "personal_demo.joblib",
     )
 
-    assert result["counts"] == {"positive": 2, "negative": 3, "calm": 2}
+    assert result["counts"] == {"positive": 2, "calm": 2, "angry": 3, "sad": 0}
     assert result["same_speaker_train_count"] == 4
     assert result["same_speaker_test_count"] == 3
-    assert len(list((recordings_root / "negative").glob("*.wav"))) == 3
+    assert len(list((recordings_root / "negative").glob("*.wav"))) == 2
+    assert len(list((recordings_root / "angry").glob("*.wav"))) == 1
     assert (tmp_path / "models" / "personal_demo.joblib").exists()
 
 
@@ -338,10 +354,11 @@ def test_undo_last_correction_removes_only_that_clip_and_retrains(
 
     result = undo_last_correction_and_retrain(recordings_root, model_path)
 
-    assert result["counts"] == {"positive": 2, "negative": 2, "calm": 2}
+    assert result["counts"] == {"positive": 2, "calm": 2, "angry": 2, "sad": 0}
     assert result["same_speaker_train_count"] == 3
     assert result["same_speaker_test_count"] == 3
     assert len(list((recordings_root / "negative").glob("*.wav"))) == 2
+    assert not list((recordings_root / "angry").glob("*.wav"))
     history_path = tmp_path / "data" / "processed" / "personal_demo" / "correction_history.json"
     assert json.loads(history_path.read_text(encoding="utf-8")) == []
 
@@ -359,6 +376,8 @@ def test_format_analysis_displays_label_percentages_and_latency():
 
     assert "最終判斷：正面" in output
     assert "正面：72.0%" in output
+    assert "生氣：18.0%" in output
+    assert "悲傷：待訓練" in output
     assert "分析時間：850.4 ms" in output
 
 

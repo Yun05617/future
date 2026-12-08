@@ -1,4 +1,4 @@
-"""Storage helpers for the local three-emotion personal demo."""
+"""Recording storage and training for the local personal emotion model."""
 
 import json
 from pathlib import Path
@@ -14,11 +14,17 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from speech_emotion.audio import AudioValidationError, normalize_audio_to_wav
+from speech_emotion.emotion_labels import (
+    LEGACY_ANGER_LABEL,
+    PERSONAL_LABELS,
+    canonical_emotion_label,
+    emotion_label_text,
+)
 from speech_emotion.features import XLSR_MODEL_ID
 from speech_emotion.training import features_for_path
 
 
-PERSONAL_LABELS = ("positive", "negative", "calm")
+STORED_LABELS = (*PERSONAL_LABELS, LEGACY_ANGER_LABEL)
 
 
 class PersonalDemoError(ValueError):
@@ -27,10 +33,19 @@ class PersonalDemoError(ValueError):
 
 def training_counts(recordings_root: Path) -> dict[str, int]:
     """Return the number of stored WAV recordings for each personal label."""
-    return {
-        label: len(list((recordings_root / label).glob("*.wav")))
+    return {label: len(paths) for label, paths in _recordings_by_label(recordings_root).items()}
+
+
+def _recordings_by_label(recordings_root: Path) -> dict[str, list[Path]]:
+    """Include the old recordings under anger without invalidating their feature cache."""
+    paths_by_label = {
+        label: [path for path in (recordings_root / label).glob("*.wav") if path.is_file()]
         for label in PERSONAL_LABELS
     }
+    paths_by_label["angry"].extend(
+        path for path in (recordings_root / LEGACY_ANGER_LABEL).glob("*.wav") if path.is_file()
+    )
+    return paths_by_label
 
 
 def add_training_audio(
@@ -43,6 +58,7 @@ def add_training_audio(
 
 def _store_training_audio(source_path: Path, label: str, recordings_root: Path) -> Path:
     """Validate and copy one recording, returning its new private path."""
+    label = canonical_emotion_label(label)
     if label not in PERSONAL_LABELS:
         raise PersonalDemoError("unsupported personal-demo label")
 
@@ -165,7 +181,7 @@ def _load_correction_history(recordings_root: Path) -> list[dict[str, str]]:
     if not isinstance(history, list) or any(
         not isinstance(item, dict)
         or not isinstance(item.get("path"), str)
-        or item.get("label") not in PERSONAL_LABELS
+        or item.get("label") not in STORED_LABELS
         for item in history
     ):
         raise PersonalDemoError("更正紀錄格式不正確，無法安全撤回。")
@@ -197,13 +213,13 @@ def add_manual_training_audio(
         if not isinstance(loaded_history, list) or any(
             not isinstance(item, dict)
             or not isinstance(item.get("path"), str)
-            or item.get("label") not in PERSONAL_LABELS
+            or item.get("label") not in STORED_LABELS
             for item in loaded_history
         ):
             raise PersonalDemoError("加入紀錄格式不正確，無法安全儲存錄音。")
         history = loaded_history
     destination = _store_training_audio(source_path, label, recordings_root)
-    history.append({"path": str(destination), "label": label})
+    history.append({"path": str(destination), "label": destination.parent.name})
     history_path.parent.mkdir(parents=True, exist_ok=True)
     history_path.write_text(
         json.dumps(history, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -226,7 +242,7 @@ def undo_last_manual_training_audio(recordings_root: Path) -> dict[str, int]:
     if (
         not isinstance(last_entry, dict)
         or not isinstance(last_entry.get("path"), str)
-        or last_entry.get("label") not in PERSONAL_LABELS
+        or last_entry.get("label") not in STORED_LABELS
     ):
         raise PersonalDemoError("加入紀錄格式不正確，無法安全撤回。")
 
@@ -247,13 +263,13 @@ def undo_last_manual_training_audio(recordings_root: Path) -> dict[str, int]:
 
 
 def train_personal_demo(recordings_root: Path, model_path: Path) -> dict[str, object]:
-    """Train a local three-class model and score a same-speaker holdout."""
-    paths_by_label = {
-        label: sorted((recordings_root / label).glob("*.wav"))
-        for label in PERSONAL_LABELS
-    }
-    if any(len(paths) < 2 for paths in paths_by_label.values()):
-        raise PersonalDemoError("每種情緒至少 2 段錄音才能訓練。")
+    """Train and evaluate the four-class model once sadness has enough audio."""
+    paths_by_label = _recordings_by_label(recordings_root)
+    if len(paths_by_label["sad"]) < 2:
+        del paths_by_label["sad"]
+    missing = [emotion_label_text(label) for label, paths in paths_by_label.items() if len(paths) < 2]
+    if missing:
+        raise PersonalDemoError(f"{'、'.join(missing)}各需至少 2 段有效錄音才能訓練。")
 
     train_paths, train_labels, test_paths, test_labels = _split_paths(paths_by_label)
     feature_map = _features_for_paths(train_paths + test_paths, recordings_root)
@@ -273,19 +289,27 @@ def train_personal_demo(recordings_root: Path, model_path: Path) -> dict[str, ob
         ),
         "same_speaker_train_count": len(train_paths),
         "same_speaker_test_count": len(test_paths),
+        "trained_labels": list(paths_by_label),
     }
     model_path.parent.mkdir(parents=True, exist_ok=True)
     artifact = {
         "pipeline": pipeline,
         "feature_names": list(train_features.columns),
         "labels": list(pipeline.classes_),
-        "model_version": "personal-three-emotion-v1",
+        "model_version": (
+            "personal-four-emotion-v1" if "sad" in paths_by_label else "personal-three-emotion-v2"
+        ),
         "split_paths": {
             "train": [str(path) for path in train_paths],
             "test": [str(path) for path in test_paths],
         },
     }
-    joblib.dump(artifact, model_path)
+    staged_model = model_path.with_name(f".{model_path.stem}-{uuid4().hex}.joblib")
+    try:
+        joblib.dump(artifact, staged_model)
+        staged_model.replace(model_path)
+    finally:
+        staged_model.unlink(missing_ok=True)
 
     metadata_path = _training_metadata_path(recordings_root)
     metadata_path.parent.mkdir(parents=True, exist_ok=True)
@@ -312,9 +336,9 @@ def correct_analysis_and_retrain(
     model_path: Path,
 ) -> dict[str, object]:
     """Store a corrected analysis recording and immediately retrain locally."""
-    destination = _store_training_audio(source_path, corrected_label, recordings_root)
     history = _load_correction_history(recordings_root)
-    history.append({"path": str(destination), "label": corrected_label})
+    destination = _store_training_audio(source_path, corrected_label, recordings_root)
+    history.append({"path": str(destination), "label": destination.parent.name})
     _save_correction_history(recordings_root, history)
     counts = training_counts(recordings_root)
     metrics = train_personal_demo(recordings_root, model_path)
@@ -353,7 +377,7 @@ def undo_last_correction_and_retrain(
 
 
 def predict_personal_demo(audio_path: Path, model_path: Path) -> dict[str, object]:
-    """Predict the three personal-demo emotions for one local recording."""
+    """Score the labels present in the current or legacy model."""
     started = perf_counter()
     try:
         artifact = joblib.load(model_path)
@@ -363,9 +387,10 @@ def predict_personal_demo(audio_path: Path, model_path: Path) -> dict[str, objec
         feature_frame = pd.DataFrame([features]).reindex(columns=feature_names)
         probabilities = pipeline.predict_proba(feature_frame)[0]
         classes = getattr(pipeline, "classes_", artifact.get("labels", ()))
-        scores = {label: 0.0 for label in PERSONAL_LABELS}
-        for label, probability in zip(classes, probabilities):
-            if label in scores:
+        scores = {}
+        for stored_label, probability in zip(classes, probabilities):
+            label = canonical_emotion_label(str(stored_label))
+            if label in PERSONAL_LABELS:
                 scores[label] = float(probability)
         emotion = max(scores, key=scores.get)
         return {

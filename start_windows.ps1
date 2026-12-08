@@ -36,6 +36,10 @@ foreach ($port in $ports) {
 }
 
 if (!$WorkspaceRoot) { $WorkspaceRoot = $env:VOICE_PROJECT_WORKSPACE }
+$existingWorkspace = Join-Path (Split-Path -Parent $root) '專題研究資料'
+if (!$WorkspaceRoot -and (Test-Path -LiteralPath (Join-Path $existingWorkspace '01_原始音檔'))) {
+    $WorkspaceRoot = $existingWorkspace
+}
 if (!$WorkspaceRoot) { $WorkspaceRoot = Join-Path $root 'workspace' }
 $env:VOICE_PROJECT_WORKSPACE = [IO.Path]::GetFullPath($WorkspaceRoot)
 $env:PYTHONPATH = Join-Path $root 'src'
@@ -52,8 +56,13 @@ $entry = switch ($Mode) {
 $entryArguments = @()
 if ($Mode -eq 'augmentation') { $entryArguments = @('--port', '7876', '--strict-port') }
 
-& $python (Join-Path $root 'scripts\prepare_handoff.py')
-if ($LASTEXITCODE -ne 0) { throw 'Could not prepare copied training paths.' }
+# Rebase metadata only for the bundled handoff workspace. An existing external
+# workspace belongs to the local installation and must not be rewritten.
+$bundledWorkspace = [IO.Path]::GetFullPath((Join-Path $root 'workspace'))
+if ($env:VOICE_PROJECT_WORKSPACE -eq $bundledWorkspace) {
+    & $python (Join-Path $root 'scripts\prepare_handoff.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare copied training paths.' }
+}
 $env:PATH = (Join-Path $root 'tools') + [IO.Path]::PathSeparator + $env:PATH
 
 Write-Host "Local data: $env:VOICE_PROJECT_WORKSPACE"

@@ -1,4 +1,4 @@
-"""Run the local personal three-emotion Gradio demo."""
+"""Run the local personal emotion Gradio demo."""
 
 import argparse
 
@@ -9,7 +9,7 @@ from speech_emotion.personal_demo_ui import APPLE_STYLE_CSS, APPLE_THEME, build_
 
 def parse_args() -> argparse.Namespace:
     """Parse local server options without starting the application."""
-    parser = argparse.ArgumentParser(description="啟動本機個人三情緒語音辨識 Demo")
+    parser = argparse.ArgumentParser(description="啟動本機個人語音情緒辨識")
     parser.add_argument("--port", type=int, default=7860, help="本機服務連接埠")
     return parser.parse_args()
 

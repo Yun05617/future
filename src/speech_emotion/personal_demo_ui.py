@@ -14,8 +14,13 @@ Image._initialized = 2
 
 import gradio as gr
 
-from speech_emotion.personal_demo import (
+from speech_emotion.emotion_labels import (
+    LABEL_TEXT,
     PERSONAL_LABELS,
+    canonical_emotion_label,
+    emotion_label_text as _label_text,
+)
+from speech_emotion.personal_demo import (
     PersonalDemoError,
     add_manual_training_audio,
     correct_analysis_and_retrain,
@@ -80,11 +85,7 @@ _SERVICES = AnalysisServices(
     transcriber=OpenAIWhisperTranscriber(),
 )
 
-LABEL_TEXT = {
-    "positive": "正面",
-    "negative": "負面",
-    "calm": "平靜",
-}
+EMOTION_CHOICES = [(text, label) for label, text in LABEL_TEXT.items()]
 
 SUPPORTED_AUDIO_UPLOAD_TYPES = [
     "audio",
@@ -132,17 +133,25 @@ APPLE_THEME = gr.themes.Base(
 )
 
 
-def _label_text(label: object) -> str:
-    """Return the Chinese display label without exposing internal values."""
-    return LABEL_TEXT.get(str(label), "未知")
-
-
 def _counts_text(counts: dict[str, int]) -> str:
     """Format the current recording count for every required class."""
     return "\n".join(
         f"- {_label_text(label)}：{counts.get(label, 0)} 段"
         for label in PERSONAL_LABELS
     )
+
+
+def _emotion_score_lines(scores: dict) -> list[str]:
+    normalized = {canonical_emotion_label(str(label)): value for label, value in scores.items()}
+    lines = []
+    for label in PERSONAL_LABELS:
+        try:
+            percentage = float(normalized[label]) * 100
+        except (KeyError, TypeError, ValueError):
+            lines.append(f"- {_label_text(label)}：待訓練")
+        else:
+            lines.append(f"- {_label_text(label)}：{percentage:.1f}%")
+    return lines
 
 
 def format_analysis(result: dict[str, object]) -> str:
@@ -159,14 +168,6 @@ def format_analysis(result: dict[str, object]) -> str:
     except (KeyError, TypeError, ValueError):
         return "### 分析失敗\n\n分析結果不完整，請重新錄音後再試。"
 
-    score_lines = []
-    for label in PERSONAL_LABELS:
-        try:
-            percentage = float(scores.get(label, 0.0)) * 100
-        except (TypeError, ValueError):
-            percentage = 0.0
-        score_lines.append(f"- {_label_text(label)}：{percentage:.1f}%")
-
     return "\n".join(
         [
             "### 分析結果",
@@ -174,7 +175,7 @@ def format_analysis(result: dict[str, object]) -> str:
             f"最終判斷：{_label_text(result.get('emotion'))}",
             "",
             "信心分數：",
-            *score_lines,
+            *_emotion_score_lines(scores),
             "",
             f"分析時間：{latency_ms:.1f} ms",
         ]
@@ -184,7 +185,7 @@ def format_analysis(result: dict[str, object]) -> str:
 def format_training(result: dict[str, object]) -> str:
     """Render within-speaker evaluation metrics in Traditional Chinese."""
     if result.get("status") == "error":
-        return "### 訓練失敗\n\n請確認三種情緒各至少有 2 段可用錄音後再試。"
+        return f"### 訓練失敗\n\n{result.get('message') or '請確認各類情緒都有足夠的有效錄音。'}"
 
     try:
         accuracy = float(result["same_speaker_accuracy"]) * 100
@@ -205,7 +206,16 @@ def format_training(result: dict[str, object]) -> str:
             f"- 訓練錄音：{train_count} 段",
             f"- 測試錄音：{test_count} 段",
         ]
-    )
+    ) + _training_scope_note(result)
+
+
+def _training_scope_note(result: dict[str, object]) -> str:
+    labels = result.get("trained_labels")
+    if not isinstance(labels, list):
+        return ""
+    if "sad" in labels:
+        return "\n\n四類情緒已納入模型。"
+    return "\n\n加入至少 2 段悲傷錄音後，即可訓練四類模型。"
 
 
 def _recording_status(counts: dict[str, int], heading: str) -> str:
@@ -283,8 +293,8 @@ def _train() -> str:
     """Train locally and suppress implementation errors from the UI."""
     try:
         return format_training(train_personal_demo(RECORDINGS_ROOT, MODEL_PATH))
-    except PersonalDemoError:
-        return format_training({"status": "error"})
+    except PersonalDemoError as error:
+        return format_training({"status": "error", "message": str(error)})
     except Exception:
         return "### 訓練失敗\n\n訓練時發生問題，請確認錄音檔後再試。"
 
@@ -313,8 +323,8 @@ def _correct_and_retrain(
         result = correct_analysis_and_retrain(
             Path(audio_path), corrected_label, RECORDINGS_ROOT, MODEL_PATH
         )
-    except PersonalDemoError:
-        return "### 無法更正\n\n錄音無法使用或三種情緒資料不足，舊模型仍可使用。"
+    except PersonalDemoError as error:
+        return f"### 無法完成更正訓練\n\n{error}"
     except Exception:
         return "### 無法重新訓練\n\n更正錄音已保留，但重新訓練失敗；舊模型仍可使用。"
 
@@ -328,7 +338,7 @@ def _correct_and_retrain(
             f"- Accuracy：{float(result['same_speaker_accuracy']) * 100:.1f}%",
             f"- Macro F1：{float(result['same_speaker_macro_f1']) * 100:.1f}%",
         ]
-    )
+    ) + _training_scope_note(result)
 
 
 def _undo_last_correction() -> str:
@@ -348,7 +358,7 @@ def _undo_last_correction() -> str:
             f"- Accuracy：{float(result['same_speaker_accuracy']) * 100:.1f}%",
             f"- Macro F1：{float(result['same_speaker_macro_f1']) * 100:.1f}%",
         ]
-    )
+    ) + _training_scope_note(result)
 
 
 def _format_combined_analysis(result: object) -> tuple[str, str, str, str, str]:
@@ -362,7 +372,10 @@ def _format_combined_analysis(result: object) -> tuple[str, str, str, str, str]:
     speaker_lines = [f"### 說話者：{identity.speaker}", "", "相似度："]
     speaker_lines += [f"- {name}：{score * 100:.1f}%" for name, score in identity.scores.items()]
     emotion_lines = [f"### 情緒：{_label_text(emotion.get('emotion'))}", "", "信心分數："]
-    emotion_lines += [f"- {_label_text(label)}：{float(emotion.get('scores', {}).get(label, 0)) * 100:.1f}%" for label in PERSONAL_LABELS]
+    if emotion.get("scores"):
+        emotion_lines += _emotion_score_lines(emotion["scores"])
+    else:
+        emotion_lines = [f"### 情緒：{_label_text(emotion.get('emotion'))}"]
     transcript_text = transcript.effective_text if transcript else ""
     summary = "\n".join([
         "### 已完成本機分析", "",
@@ -495,10 +508,13 @@ def _save_combined_correction(record_id: str, speaker: str, emotion: str, transc
             retrain_note = "\n\n已用更正說話者更新聲紋範本，並在資料足夠時重新訓練身分分類器。"
         if result.processed_path and emotion in PERSONAL_LABELS:
             try:
-                correct_analysis_and_retrain(result.processed_path, emotion, RECORDINGS_ROOT, MODEL_PATH)
+                training = correct_analysis_and_retrain(
+                    result.processed_path, emotion, RECORDINGS_ROOT, MODEL_PATH
+                )
                 retrain_note += "\n\n已用更正情緒重新訓練情緒模型。"
-            except PersonalDemoError:
-                retrain_note += "\n\n情緒更正已保存；目前三類資料不足，暫時未重新訓練。"
+                retrain_note += _training_scope_note(training)
+            except PersonalDemoError as error:
+                retrain_note += f"\n\n情緒模型更新需要處理以下問題。{error}"
         formatted = _format_combined_analysis(result)
         return ("### 更正已保存" + retrain_note, formatted[1], formatted[2], transcript)
     except Exception as error:
@@ -609,13 +625,13 @@ def _export_pitch_recordings(label, microphone_path, uploaded_paths, semitones):
 
 
 def build_demo() -> gr.Blocks:
-    """Build the local-only personal three-emotion Gradio page."""
+    """Build the local personal emotion training page."""
     initial_counts = training_counts(RECORDINGS_ROOT)
     with gr.Blocks(title="具身分辨識與情緒感知的聊天機器人｜模型訓練後台") as demo:
         gr.Markdown(
             "<div id='hero'><div class='eyebrow'>LOCAL SPEECH EMOTION DEMO</div>"
             "<h1>模型訓練後台</h1>"
-            "<p>用你的聲音建立專屬的三情緒模型，完成訓練後，立即查看每段語音的正面、負面與平靜傾向。</p></div>"
+            "<p>錄製或匯入正面、平靜、生氣與悲傷的語音，訓練個人情緒模型。</p></div>"
         )
 
         with gr.Group(elem_classes=["section-card"]):
@@ -625,8 +641,8 @@ def build_demo() -> gr.Blocks:
             )
             with gr.Row(equal_height=True, elem_classes=["training-input-row"]):
                 with gr.Column(scale=1, min_width=0, elem_classes=["training-input-column"]):
-                    label = gr.Dropdown(
-                        choices=[(LABEL_TEXT[key], key) for key in PERSONAL_LABELS],
+                    label = gr.Radio(
+                        choices=EMOTION_CHOICES,
                         value="positive",
                         label="情緒標籤",
                     )
@@ -663,7 +679,7 @@ def build_demo() -> gr.Blocks:
         with gr.Group(elem_classes=["section-card"]):
             gr.Markdown(
                 "<div class='section-heading'><div class='step'>STEP 02</div>"
-                "<h2>訓練個人模型</h2><p>三種情緒各至少需要兩段有效錄音；資料越多，判斷越穩定。</p></div>"
+                "<h2>訓練個人模型</h2><p>正面、平靜、生氣與悲傷各需至少 2 段有效錄音，才能訓練四類模型。</p></div>"
             )
             train_button = gr.Button("訓練個人 Demo", variant="primary")
             training_result = gr.Markdown("尚未訓練。", elem_classes=["result-panel"])
@@ -671,7 +687,7 @@ def build_demo() -> gr.Blocks:
         with gr.Group(elem_classes=["section-card"]):
             gr.Markdown(
                 "<div class='section-heading'><div class='step'>STEP 03</div>"
-                "<h2>立即分析</h2><p>錄製或上傳一段新的聲音，查看模型判斷與三種情緒的信心分數。</p></div>"
+                "<h2>立即分析</h2><p>錄製或上傳一段新的聲音，查看已訓練情緒的信心分數。</p></div>"
             )
             analysis_microphone = gr.Audio(
                 sources=["microphone"],
@@ -692,7 +708,7 @@ def build_demo() -> gr.Blocks:
             )
             with gr.Row():
                 corrected_label = gr.Dropdown(
-                    choices=[(LABEL_TEXT[key], key) for key in PERSONAL_LABELS],
+                    choices=EMOTION_CHOICES,
                     value="positive",
                     label="正確情緒",
                 )
@@ -749,7 +765,7 @@ def build_demo() -> gr.Blocks:
             gr.Markdown("<div class='correction-area'><h3>更正這次分析</h3><p>正確答案會保存到桌面「專題研究」。說話者更正會更新聲紋範本；情緒更正會加入現有情緒訓練資料。</p></div>")
             with gr.Row():
                 speaker_correction = gr.Dropdown(choices=[*KNOWN_SPEAKERS, UNKNOWN_SPEAKER], value=UNKNOWN_SPEAKER, label="正確說話者")
-                emotion_correction = gr.Dropdown(choices=[(LABEL_TEXT[key], key) for key in PERSONAL_LABELS], value="calm", label="正確情緒")
+                emotion_correction = gr.Dropdown(choices=EMOTION_CHOICES, value="calm", label="正確情緒")
             transcript_correction = gr.Textbox(label="正確逐字稿（可留白）", lines=3)
             save_correction_button = gr.Button("儲存更正並更新模型")
             correction_status = gr.Markdown("", elem_classes=["result-panel"])
@@ -799,15 +815,15 @@ def build_integrated_demo() -> gr.Blocks:
             chat_transcript = gr.Textbox(label="本次原始中文轉寫", lines=3, interactive=False)
             with gr.Row():
                 chat_speaker_correction = gr.Dropdown(choices=[*KNOWN_SPEAKERS, UNKNOWN_SPEAKER], value=UNKNOWN_SPEAKER, label="正確說話者")
-                chat_emotion_correction = gr.Dropdown(choices=[(LABEL_TEXT[key], key) for key in PERSONAL_LABELS], value="calm", label="正確情緒")
+                chat_emotion_correction = gr.Dropdown(choices=EMOTION_CHOICES, value="calm", label="正確情緒")
             chat_transcript_correction = gr.Textbox(label="正確逐字稿（可留白）", lines=2)
             chat_correction_button = gr.Button("儲存更正並更新模型")
             chat_correction_status = gr.Markdown("", elem_classes=["result-panel"])
 
         with gr.Accordion("訓練情緒模型", open=False):
-            gr.Markdown("三種情緒各至少加入兩段有效錄音，資料越多，三類判斷越穩定。")
+            gr.Markdown("四種情緒各至少加入 2 段有效錄音，即可訓練四類模型。")
             with gr.Row(equal_height=True):
-                emotion_label = gr.Dropdown(choices=[(LABEL_TEXT[key], key) for key in PERSONAL_LABELS], value="positive", label="情緒標籤")
+                emotion_label = gr.Radio(choices=EMOTION_CHOICES, value="positive", label="情緒標籤")
                 emotion_microphone = gr.Audio(sources=["microphone"], type="filepath", label="錄製訓練語音")
                 emotion_upload = gr.File(file_types=SUPPORTED_AUDIO_UPLOAD_TYPES, file_count="multiple", type="filepath", label="一次上傳多段音檔")
             with gr.Row():

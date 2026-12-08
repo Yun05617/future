@@ -18,3 +18,24 @@ def test_startup_accepts_updated_showcase():
     from speech_emotion.showcase_ui import build_showcase_demo
 
     module.verify_showcase_config(build_showcase_demo().get_config_file())
+
+
+def test_startup_rejects_static_portrait_with_old_voice_hooks():
+    from speech_emotion.showcase_ui import build_showcase_demo
+
+    config = build_showcase_demo().get_config_file()
+    header = next(item for item in config["components"]
+                  if item["props"].get("elem_id") == "companion-header")
+    header["props"]["value"] = '<img src="old-portrait.png">'
+    with pytest.raises(ValueError, match="animated characters"):
+        module.verify_showcase_config(config)
+
+
+def test_startup_rejects_missing_automatic_speech_chain():
+    from speech_emotion.showcase_ui import build_showcase_demo
+
+    config = build_showcase_demo().get_config_file()
+    config["dependencies"] = [event for event in config["dependencies"]
+                              if event.get("api_name") != "_play_reply"]
+    with pytest.raises(ValueError, match="Automatic reply speech"):
+        module.verify_showcase_config(config)

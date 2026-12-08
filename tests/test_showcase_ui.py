@@ -1,4 +1,4 @@
-def test_showcase_page_includes_history_sidebar_and_local_voice_controls():
+def test_showcase_page_has_history_and_autoplay_without_voice_controls():
     from pathlib import Path
     from speech_emotion.showcase_ui import BROWSER_RECORDER_HTML, SHOWCASE_CSS, build_showcase_demo
 
@@ -10,9 +10,10 @@ def test_showcase_page_includes_history_sidebar_and_local_voice_controls():
     assert "搜尋歷史對話" in rendered
     assert "篩選使用者" in rendered
     assert "歷史對話" in rendered
-    assert "重新播放語音" in rendered
-    assert "溫柔女聲" in rendered
-    assert "中性聲線" in rendered
+    assert "重新播放語音" not in rendered
+    assert "溫柔女聲" not in rendered
+    assert "中性聲線" not in rendered
+    assert "清除目前內容" in rendered
     assert "flex-wrap:nowrap" in SHOWCASE_CSS
     assert "flex:0 0 44px" in SHOWCASE_CSS
     assert 'sources=["upload"]' in Path("src/speech_emotion/showcase_ui.py").read_text(encoding="utf-8")
@@ -22,11 +23,16 @@ def test_showcase_page_includes_history_sidebar_and_local_voice_controls():
     assert "#browser-recorder" in SHOWCASE_CSS
     assert "display:none!important" in SHOWCASE_CSS
     assert "#input-dock #audio-input button::after" not in SHOWCASE_CSS
-    playback = next(item for item in config["dependencies"] if item["api_name"] == "_play_reply")
+    playback, = [item for item in config["dependencies"] if item["api_name"] == "_play_reply"]
     components = {item["id"]: item for item in config["components"]}
-    assert [components[item]["type"] for item in playback["outputs"]] == ["audio", "markdown", "state"]
-    assert playback["js"] is None
-    assert components[playback["outputs"][0]]["props"]["autoplay"] is True
+    assert [components[item]["type"] for item in playback["outputs"]] == ["audio", "markdown"]
+    assert components[playback["outputs"][0]]["props"]["visible"] is False
+    assert any(
+        dependency.get("trigger_after") == playback["id"]
+        and dependency["inputs"] == playback["outputs"][:1]
+        and "companion-speech-ready" in (dependency.get("js") or "")
+        for dependency in config["dependencies"]
+    )
 
 
 def test_companion_portrait_has_five_animated_character_sets_and_responsive_layout():
@@ -84,15 +90,14 @@ def test_companion_portrait_has_five_animated_character_sets_and_responsive_layo
     assert "companion-speech-ready" in header["props"]["js_on_load"]
     assert "目前使用者" in header["props"]["js_on_load"]
     assert "reply-audio" in header["props"]["js_on_load"]
-    assert "deepQueryAll(scope, '#reply-audio audio')" in header["props"]["js_on_load"]
+    assert '<audio id="reply-audio" hidden' in header["props"]["value"]
     assert "setInterval(syncModel, 200)" in header["props"]["js_on_load"]
-    assert "!audio.paused && !audio.ended" in header["props"]["js_on_load"]
-    assert "const anyPlaying" in header["props"]["js_on_load"]
+    assert "audio.play()" in header["props"]["js_on_load"]
+    assert "audio.addEventListener('playing'" in header["props"]["js_on_load"]
     assert "setCharacter" in header["props"]["js_on_load"]
     assert "setAudioLevel" in header["props"]["js_on_load"]
     turn = next(item for item in config["dependencies"] if item["api_name"] == "_run_turn")
     assert "Boolean(microphone || upload)" in turn["js"]
-    assert any("companion-turn-finish" in (item["js"] or "") for item in config["dependencies"])
     assert "frame.classList.contains('is-visible')) return" not in header["props"]["js_on_load"]
     assert "classList.remove" not in header["props"]["js_on_load"]
     assert "companion-reset" not in str(config)
@@ -140,14 +145,34 @@ def test_storage_permission_failure_keeps_history_and_recording(monkeypatch):
         "", "recording.webm", None, history, "conversation-1", "", "全部使用者",
     )
 
-    assert len(result) == 12
+    assert len(result) == 13
     assert result[0] == history
     assert "沒有權限" in result[1]
     assert "7862" in result[1]
     assert result[4] == "信心度：—"
     assert result[7] == "conversation-1"
     assert result[9]["__type__"] == "update"
-    assert result[10:] == ("recording.webm", None)
+    assert result[10:] == ("recording.webm", None, None)
+
+
+def test_send_schedules_only_the_new_reply_with_its_character(monkeypatch):
+    from types import SimpleNamespace
+    from speech_emotion import showcase_ui
+
+    old_reply = {"role": "assistant", "content": "上一句"}
+    turn = SimpleNamespace(
+        analysis=None, history=[old_reply, {"role": "assistant", "content": "這一輪的回覆"}],
+        error=None, user_status="目前使用者：紀律廷", emotion_status="未分析", conversation_id=None,
+    )
+    monkeypatch.setattr(showcase_ui, "run_showcase_chat_turn", lambda *args, **kwargs: turn)
+    monkeypatch.setattr(showcase_ui, "_history_choices", lambda *args: [])
+    args = ("", "voice.wav", None, [old_reply], None, "", "全部使用者")
+    assert showcase_ui._run_turn(*args)[-1] == ("這一輪的回覆", "紀律廷")
+    turn.error = "語音分析失敗"
+    turn.history = [old_reply]
+    failed = showcase_ui._run_turn(*args)
+    assert failed[1] == "語音分析失敗"
+    assert failed[-1] is None
 
 
 def test_confidence_tracks_current_classifier_support_and_resets(monkeypatch):

@@ -15,6 +15,7 @@ import numpy as np
 import soundfile as sf
 
 from speech_emotion.audio import AudioValidationError, load_valid_audio
+from speech_emotion.emotion_labels import PERSONAL_LABELS, canonical_emotion_label
 
 
 class PitchAugmentationError(ValueError):
@@ -49,8 +50,10 @@ def export_pitch_batch(
     steps = _validate_steps(semitones)
     if not sources:
         raise PitchAugmentationError("請先錄音或上傳音訊檔。")
-    if emotion_label not in {None, "positive", "negative", "calm"}:
-        raise PitchAugmentationError("情緒標籤無法使用。")
+    if emotion_label is not None:
+        emotion_label = canonical_emotion_label(emotion_label)
+        if emotion_label not in PERSONAL_LABELS:
+            raise PitchAugmentationError("情緒標籤無法使用。")
 
     # Validate every source before creating output; file hashes also group variants.
     prepared = []

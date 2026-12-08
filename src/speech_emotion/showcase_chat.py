@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Protocol
 
 from speech_emotion.chat_memory import ConversationStore
+from speech_emotion.emotion_labels import emotion_tendency_text
 from speech_emotion.integrated_demo import AnalysisServices, CombinedAnalysis, analyse_recording
 from speech_emotion.ollama_client import OllamaUnavailableError
 from speech_emotion.speaker_identity import IdentityResult, UNKNOWN_SPEAKER
@@ -14,7 +15,6 @@ from speech_emotion.workspace import ProjectWorkspace
 
 
 MODEL_NAME = "gemma4:12b"
-_EMOTION_TEXT = {"positive": "正面傾向", "negative": "負面傾向", "calm": "平靜傾向"}
 
 
 def traditional_chat_history(history: list[dict]) -> list[dict[str, str]]:
@@ -85,7 +85,7 @@ def _voice_input(
 def _status_for(analysis: CombinedAnalysis) -> tuple[str, str]:
     speaker = analysis.identity.speaker if analysis.identity else UNKNOWN_SPEAKER
     emotion = (analysis.emotion or {}).get("emotion")
-    return f"目前使用者：{speaker}", f"聲音情緒（模型判斷）：{_EMOTION_TEXT.get(str(emotion), '未分析')}"
+    return f"目前使用者：{speaker}", f"聲音情緒（模型判斷）：{emotion_tendency_text(emotion)}"
 
 
 def run_showcase_chat_turn(

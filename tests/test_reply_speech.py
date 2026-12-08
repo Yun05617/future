@@ -26,9 +26,10 @@ def test_reply_text_is_data_and_repeated_playback_uses_cached_audio(monkeypatch,
             audio.writeframes(b"\x01\x00" * 1600)
 
     monkeypatch.setattr(reply_speech.subprocess, "run", fake_run)
-    output = reply_speech.synthesize_reply(text, "gentle", tmp_path)
-    assert reply_speech.synthesize_reply(text, "gentle", tmp_path) == output
-    assert len(calls) == 1
+    output = reply_speech.synthesize_reply(text, "female", tmp_path)
+    assert reply_speech.synthesize_reply(text, "female", tmp_path) == output
+    assert reply_speech.synthesize_reply(text, "male", tmp_path) != output
+    assert [call["voice_gender"] for call in calls] == ["female", "male"]
     assert calls[0]["text"] == text
     assert output.read_bytes()[:4] == b"RIFF"
 
@@ -40,39 +41,47 @@ def test_failed_synthesis_removes_partial_audio(monkeypatch, tmp_path):
 
     monkeypatch.setattr(reply_speech.subprocess, "run", fail)
     with pytest.raises(reply_speech.ReplySpeechError):
-        reply_speech.synthesize_reply("你好", "neutral", tmp_path)
+        reply_speech.synthesize_reply("你好", "male", tmp_path)
     assert not list(tmp_path.glob("*.wav"))
 
 
-def test_play_button_returns_inline_message_when_no_reply_exists(monkeypatch):
+def test_turn_without_new_reply_skips_synthesis_and_preserves_status(monkeypatch):
     from speech_emotion.showcase_ui import _play_reply
 
-    def synthesize(text, mode, directory):
-        assert text == ""
-        raise reply_speech.ReplySpeechError("尚無可播放的回覆")
+    def synthesize(*args):
+        pytest.fail("A turn without a reply must not synthesize speech")
 
     monkeypatch.setattr("speech_emotion.showcase_ui.synthesize_reply", synthesize)
-    assert _play_reply([], "gentle") == (None, "尚無可播放的回覆", 0.0)
+    assert _play_reply(None) == (None, {"__type__": "update"})
 
 
-def test_reply_playback_accepts_gradio_list_content(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("character", "gender"), [
+    ("姜昀廷", "female"),
+    ("紀律廷", "female"),
+    ("趙科翰", "female"),
+    ("莊媗丞", "male"),
+    ("未知使用者", "male"),
+    ("未設定角色", "male"),
+])
+def test_reply_playback_uses_the_displayed_characters_voice(monkeypatch, tmp_path, character, gender):
     from speech_emotion import showcase_ui
 
     captured = {}
 
-    def synthesize(text, mode, directory):
-        captured.update(text=text, mode=mode)
-        return tmp_path / "reply.wav"
+    def synthesize(text, voice_gender, directory):
+        captured.update(text=text, voice_gender=voice_gender)
+        path = tmp_path / "reply.wav"
+        with wave.open(str(path), "wb") as audio:
+            audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            audio.writeframes(b"\x01\x00" * 1600)
+        return path
 
     monkeypatch.setattr(showcase_ui, "synthesize_reply", synthesize)
-    audio, error, duration = showcase_ui._play_reply(
-        [{"role": "assistant", "content": ["你", "好"]}], "gentle",
-    )
+    audio, error = showcase_ui._play_reply(("你好", character))
 
-    assert captured == {"text": "你好", "mode": "gentle"}
-    assert audio.endswith("reply.wav")
+    assert captured == {"text": "你好", "voice_gender": gender}
+    assert audio.startswith(b"RIFF")
     assert error == ""
-    assert duration >= 1.0
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS speech adapter")
@@ -97,7 +106,7 @@ def test_macos_reply_uses_local_say_and_converts_to_wav(monkeypatch, tmp_path):
 
     monkeypatch.setattr(reply_speech.subprocess, "run", fake_run)
     monkeypatch.setattr(reply_speech.shutil, "which", lambda name: f"/usr/bin/{name}")
-    output = reply_speech.synthesize_reply(text, "gentle", tmp_path)
+    output = reply_speech.synthesize_reply(text, "female", tmp_path)
 
     assert output.read_bytes()[:4] == b"RIFF"
     assert calls[0][0][0] == "/usr/bin/say"

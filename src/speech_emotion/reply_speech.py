@@ -1,4 +1,4 @@
-"""Generate local reply audio with the installed Windows Chinese voices."""
+"""Generate local reply audio with the operating system's installed voices."""
 
 import base64
 import hashlib
@@ -33,11 +33,14 @@ $file = $null
 try {
     $voices = @([Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language -eq 'zh-TW' })
     if (!$voices.Count) { throw 'No installed Traditional Chinese voice.' }
-    $gender = if ($request.mode -eq 'gentle') { 'Female' } else { 'Male' }
-    $voice = $voices | Where-Object { $_.Gender.ToString() -eq $gender } | Select-Object -First 1
-    if (!$voice) { $voice = $voices[0] }
+    $gender = if ($request.voice_gender -eq 'female') { 'Female' } else { 'Male' }
+    $matchingVoices = @($voices | Where-Object { $_.Gender.ToString() -eq $gender })
+    $preferredName = if ($gender -eq 'Female') { 'Yating' } else { 'Zhiwei' }
+    $voice = $matchingVoices | Where-Object { $_.DisplayName -like "*$preferredName*" } | Select-Object -First 1
+    if (!$voice) { $voice = $matchingVoices | Select-Object -First 1 }
+    if (!$voice) { throw "No installed Traditional Chinese voice of the requested gender ($gender)." }
     $synth.Voice = $voice
-    $synth.Options.SpeakingRate = if ($request.mode -eq 'gentle') { 0.94 } else { 1.0 }
+    $synth.Options.SpeakingRate = if ($gender -eq 'Female') { 0.94 } else { 1.0 }
     $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
         $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and
         $_.GetParameters().Count -eq 1 -and $_.GetGenericArguments().Count -eq 1 -and
@@ -59,22 +62,25 @@ try {
 """
 
 
-def synthesize_reply(text: str, mode: str, output_directory: Path) -> Path:
+def synthesize_reply(text: str, voice_gender: str, output_directory: Path) -> Path:
     """Cache a WAV for one reply without passing reply text through the shell."""
     text = text.strip()
     if not text:
         raise ReplySpeechError("尚無可播放的回覆，請先傳送一則訊息。")
-    if mode not in {"gentle", "neutral"}:
-        raise ReplySpeechError("請選擇可用的回覆聲線。")
-    output_directory.mkdir(parents=True, exist_ok=True)
-    adapter = "windows-speech-v1" if os.name == "nt" else "macos-say-v1"
-    digest = hashlib.sha256(f"{adapter}:{mode}:{text}".encode("utf-8")).hexdigest()
+    if voice_gender not in {"female", "male"}:
+        raise ReplySpeechError("找不到此角色的回覆聲線。")
+    adapter = "windows-speech-v2" if os.name == "nt" else "macos-say-v1"
+    digest = hashlib.sha256(f"{adapter}:{voice_gender}:{text}".encode("utf-8")).hexdigest()
     destination = output_directory / f"{digest}.wav"
-    if destination.is_file() and destination.stat().st_size > 44:
-        return destination
+    try:
+        output_directory.mkdir(parents=True, exist_ok=True)
+        if destination.is_file() and destination.stat().st_size > 44:
+            return destination
+    except OSError as error:
+        raise ReplySpeechError("無法存取本機回覆語音資料夾。") from error
 
     if sys.platform == "darwin":
-        return _synthesize_macos(text, mode, destination)
+        return _synthesize_macos(text, voice_gender, destination)
     if os.name != "nt":
         raise ReplySpeechError("目前的本機語音輸出只支援 macOS 或 Windows 中文語音。")
 
@@ -84,7 +90,7 @@ def synthesize_reply(text: str, mode: str, output_directory: Path) -> Path:
     try:
         with tempfile.NamedTemporaryFile(suffix=".wav", dir=output_directory, delete=False) as temporary:
             temporary_path = Path(temporary.name)
-        payload = {"text": text, "mode": mode, "output_path": str(temporary_path.resolve())}
+        payload = {"text": text, "voice_gender": voice_gender, "output_path": str(temporary_path.resolve())}
         subprocess.run(
             [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", script],
             input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -99,14 +105,15 @@ def synthesize_reply(text: str, mode: str, output_directory: Path) -> Path:
     except (OSError, subprocess.SubprocessError) as error:
         details = error.stderr.decode("utf-8", errors="replace") if isinstance(error, subprocess.CalledProcessError) else str(error)
         logger.error("Windows reply speech failed: %s", details)
-        raise ReplySpeechError("無法產生回覆語音，請確認 Windows 已安裝繁體中文語音。") from error
+        voice_label = "女聲" if voice_gender == "female" else "男聲"
+        raise ReplySpeechError(f"無法產生回覆語音，請確認 Windows 的台灣華語{voice_label}可正常使用。") from error
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
     return destination
 
 
-def _synthesize_macos(text: str, mode: str, destination: Path) -> Path:
+def _synthesize_macos(text: str, voice_gender: str, destination: Path) -> Path:
     """Generate Taiwanese Mandarin locally without sending text to a cloud service."""
     say = shutil.which("say") or "/usr/bin/say"
     ffmpeg = shutil.which("ffmpeg")
@@ -117,8 +124,8 @@ def _synthesize_macos(text: str, mode: str, destination: Path) -> Path:
         except (ImportError, RuntimeError, OSError) as error:
             raise ReplySpeechError("找不到 FFmpeg，無法轉換 macOS 回覆語音。") from error
 
-    voice = "Meijia" if mode == "gentle" else "Reed"
-    rate = "175" if mode == "gentle" else "190"
+    voice = "Meijia" if voice_gender == "female" else "Reed"
+    rate = "175" if voice_gender == "female" else "190"
     aiff_path = None
     wav_path = None
     try:

@@ -7,15 +7,14 @@ import math
 from pathlib import Path
 import re
 from urllib.parse import quote
-import wave
 
 import gradio as gr
 
 from speech_emotion.chat_memory import Conversation, ConversationStore
+from speech_emotion.emotion_labels import emotion_tendency_text
 from speech_emotion.personal_demo_ui import (
+    EMOTION_CHOICES,
     KNOWN_SPEAKERS,
-    LABEL_TEXT,
-    PERSONAL_LABELS,
     SUPPORTED_AUDIO_UPLOAD_TYPES,
     WORKSPACE,
     _SERVICES,
@@ -33,11 +32,11 @@ logger = logging.getLogger(__name__)
 _STORE = ConversationStore(WORKSPACE.root.parent)
 _CHARACTER_ROOT = Path(__file__).resolve().parents[2] / "assets" / "characters2d"
 CHARACTER_ASSETS = {
-    "姜昀廷": {"slug": "jiang-yunting"},
-    "紀律廷": {"slug": "ji-luting"},
-    "趙科翰": {"slug": "zhao-kehan"},
-    "莊媗丞": {"slug": "zhuang-hsuancheng"},
-    "未知使用者": {"slug": "unknown-user"},
+    "姜昀廷": {"slug": "jiang-yunting", "voice_gender": "female"},
+    "紀律廷": {"slug": "ji-luting", "voice_gender": "female"},
+    "趙科翰": {"slug": "zhao-kehan", "voice_gender": "female"},
+    "莊媗丞": {"slug": "zhuang-hsuancheng", "voice_gender": "male"},
+    UNKNOWN_SPEAKER: {"slug": "unknown-user", "voice_gender": "male"},
 }
 for _character in CHARACTER_ASSETS.values():
     _slug = _character.pop("slug")
@@ -60,7 +59,8 @@ COMPANION_HEADER_CSS = """
 .companion-frame[data-avatar-state="thinking"] .character-stage { animation:companion-breathe 1.8s ease-in-out infinite; }
 .companion-frame[data-avatar-state="speaking"] .character-stage { animation:companion-speak .72s ease-in-out infinite; }
 .companion-frame[data-emotion="正面傾向"] .character-stage img { filter:saturate(1.06) brightness(1.02); }
-.companion-frame[data-emotion="負面傾向"] .character-stage img { filter:saturate(.84) brightness(.96); }
+.companion-frame[data-emotion="生氣傾向"] .character-stage img,
+.companion-frame[data-emotion="悲傷傾向"] .character-stage img { filter:saturate(.84) brightness(.96); }
 .companion-meta { display:block; margin-top:-6px; color:var(--warm-text,#302b2a); text-align:center; font-size:13px; font-weight:750; line-height:1.35; }
 @keyframes companion-breathe { 50% { transform:translateY(-2px); } }
 @keyframes companion-speak { 50% { transform:translateY(-1px) scale(1.004); } }
@@ -70,7 +70,7 @@ COMPANION_HEADER_CSS = """
 
 COMPANION_HEADER_JS = r"""
 const frame = element.querySelector('#companion-avatar');
-const stage = frame.querySelector('.character-stage');
+const audio = element.querySelector('#reply-audio');
 const base = frame.querySelector('.character-base');
 const talk = frame.querySelector('.character-talk');
 const blink = frame.querySelector('.character-blink');
@@ -82,19 +82,10 @@ let currentName = '未知使用者';
 let audioFrame = 0;
 let audioContext = null;
 let analyser = null;
-const audioSources = new WeakMap();
-let speechToken = 0;
 
 function rootScope() {
     const host = document.querySelector('gradio-app');
     return host && host.shadowRoot ? host.shadowRoot : document;
-}
-function deepQueryAll(root, selector) {
-    const found = [...root.querySelectorAll(selector)];
-    root.querySelectorAll('*').forEach(node => {
-        if (node.shadowRoot) found.push(...deepQueryAll(node.shadowRoot, selector));
-    });
-    return found;
 }
 function setCharacter(requestedName) {
     const nextName = config[requestedName] ? requestedName : '未知使用者';
@@ -145,33 +136,36 @@ function animateAudioLevel() {
     setAudioLevel(level);
     audioFrame = requestAnimationFrame(animateAudioLevel);
 }
-function bindAudio(audio) {
-    if (!audio || audio.dataset.companionBound) return;
-    audio.dataset.companionBound = 'true';
-    const startSpeaking = () => {
-        setState('speaking');
+function stopSpeech() {
+    audio.pause();
+    if (audio.hasAttribute('src')) {
+        audio.removeAttribute('src');
+        audio.load();
+    }
+    stopAudioAnimation();
+    setState('ready');
+}
+audio.addEventListener('playing', () => {
+    setState('speaking');
+    if (!analyser && audioContext?.state === 'running') {
         try {
-            audioContext ||= new AudioContext();
-            if (!audioSources.has(audio)) {
-                const source = audioContext.createMediaElementSource(audio);
-                const audioAnalyser = audioContext.createAnalyser();
-                audioAnalyser.fftSize = 256;
-                source.connect(audioAnalyser); audioAnalyser.connect(audioContext.destination);
-                audioSources.set(audio, {source, analyser:audioAnalyser});
-            }
-            analyser = audioSources.get(audio).analyser;
-            audioContext.resume();
-        } catch (_) { analyser = null; }
-        stopAudioAnimation(); animateAudioLevel();
-    };
-    audio.addEventListener('play', startSpeaking, options);
-    const finish = () => requestAnimationFrame(() => {
-        const anyPlaying = deepQueryAll(rootScope(), '#reply-audio audio')
-            .some(candidate => !candidate.paused && !candidate.ended);
-        if (!anyPlaying) { stopAudioAnimation(); setState('ready'); }
-    });
-    audio.addEventListener('pause', finish, options); audio.addEventListener('ended', finish, options);
-    if (!audio.paused && !audio.ended) startSpeaking();
+            const analyserNode = audioContext.createAnalyser();
+            analyserNode.fftSize = 256;
+            audioContext.createMediaElementSource(audio).connect(analyserNode);
+            analyserNode.connect(audioContext.destination);
+            analyser = analyserNode;
+        } catch (_) { /* The regular audio player can still speak without an analyser. */ }
+    }
+    stopAudioAnimation();
+    animateAudioLevel();
+}, options);
+for (const eventName of ['pause', 'ended', 'error']) {
+    audio.addEventListener(eventName, () => {
+        if (frame.dataset.avatarState === 'speaking') {
+            stopAudioAnimation();
+            setState('ready');
+        }
+    }, options);
 }
 function syncModel() {
     const scope = rootScope();
@@ -181,26 +175,36 @@ function syncModel() {
     if (userMatch) setCharacter(userMatch[1].trim());
     const emotionMatch = text.match(/模型判斷[）)]?[：:]\s*([^\n]+)/);
     if (emotionMatch) setEmotion(emotionMatch[1].trim());
-    deepQueryAll(scope, '#reply-audio audio').forEach(bindAudio);
 }
 setCharacter(currentName); setState('ready'); scheduleBlink(); syncModel();
 const scanTimer = window.setInterval(syncModel, 200);
 window.addEventListener('companion-turn-start', event => {
+    stopSpeech();
+    try {
+        audioContext ||= new AudioContext();
+        audioContext.resume().catch(() => {});
+    } catch (_) { /* The regular audio player handles autoplay. */ }
     setState(event.detail.voice ? 'listening' : 'thinking');
 }, options);
-window.addEventListener('companion-turn-finish', event => {
-    syncModel(); if (frame.dataset.avatarState !== 'speaking') setState('ready');
-}, options);
+window.addEventListener('companion-speech-reset', stopSpeech, options);
 window.addEventListener('companion-speech-ready', event => {
-    const duration = Math.max(.4, Number(event.detail.duration) || 1);
-    const token = ++speechToken;
-    setState('speaking'); stopAudioAnimation(); animateAudioLevel();
-    window.setTimeout(() => {
-        if (token === speechToken) { stopAudioAnimation(); setState('ready'); }
-    }, duration * 1000 + 180);
+    stopSpeech();
+    syncModel();
+    if (!event.detail.file?.url) return;
+    audio.src = event.detail.file.url;
+    audio.play().catch(error => {
+        if (error.name !== 'AbortError') console.warn('Reply audio could not play:', error);
+    });
 }, options);
 const observer = new MutationObserver(() => {
-    if (!element.isConnected) { controller.abort(); observer.disconnect(); clearInterval(scanTimer); stopAudioAnimation(); return; }
+    if (!element.isConnected) {
+        controller.abort();
+        observer.disconnect();
+        clearInterval(scanTimer);
+        stopSpeech();
+        audioContext?.close().catch(() => {});
+        return;
+    }
     syncModel();
 });
 observer.observe(rootScope(), {childList:true, subtree:true, characterData:true});
@@ -210,12 +214,12 @@ COMPANION_START_JS = """(message, microphone, upload, history, conversationId, q
     window.dispatchEvent(new CustomEvent('companion-turn-start', {detail:{voice:Boolean(microphone || upload)}}));
     return [message, microphone, upload, history, conversationId, query, speakerFilter];
 }"""
-COMPANION_FINISH_JS = """(status) => {
-    window.dispatchEvent(new CustomEvent('companion-turn-finish', {detail:{failed:Boolean(status)}}));
+COMPANION_RESET_JS = """() => {
+    window.dispatchEvent(new Event('companion-speech-reset'));
     return [];
 }"""
-COMPANION_SPEECH_JS = """(duration) => {
-    window.dispatchEvent(new CustomEvent('companion-speech-ready', {detail:{duration:Number(duration) || 1}}));
+COMPANION_SPEECH_JS = """(file) => {
+    window.dispatchEvent(new CustomEvent('companion-speech-ready', {detail:{file}}));
     return [];
 }"""
 
@@ -245,7 +249,8 @@ def _companion_header() -> str:
         f'<img class="character-base" src="{escape(default["base"], quote=True)}" alt="目前對話使用者的 2D 動態角色" loading="eager" decoding="async">'
         f'<img class="character-talk" src="{escape(default["talk"], quote=True)}" alt="" aria-hidden="true" decoding="async">'
         f'<img class="character-blink" src="{escape(default["blink"], quote=True)}" alt="" aria-hidden="true" decoding="async">'
-        '</div><figcaption class="companion-meta character-name">未知使用者</figcaption></figure></section>'
+        '</div><figcaption class="companion-meta character-name">未知使用者</figcaption></figure>'
+        '<audio id="reply-audio" hidden preload="none"></audio></section>'
     )
 
 SHOWCASE_CSS = """
@@ -347,7 +352,7 @@ def _record_confidence(record_id: str | None) -> str:
 def _conversation_status(conversation: Conversation) -> tuple[str, str, str, str]:
     latest_turn = conversation.voice_turns[-1] if conversation.voice_turns else {}
     emotion = latest_turn.get("emotion") if latest_turn else None
-    emotion_text = {"positive": "正面傾向", "negative": "負面傾向", "calm": "平靜傾向"}.get(emotion, "未分析")
+    emotion_text = emotion_tendency_text(emotion)
     transcript = to_traditional_chinese(str(latest_turn.get("transcript") or "尚未分析語音。"))
     return (
         f"目前使用者：{conversation.speaker}", f"聲音情緒（模型判斷）：{emotion_text}",
@@ -383,25 +388,23 @@ def _delete_chat(conversation_id: str | None, query: str, speaker_filter: str):
     )
 
 
-def _play_reply(history: list[dict[str, str]], voice_mode: str):
-    content = next((item.get("content", "") for item in reversed(history or []) if item.get("role") == "assistant"), "")
-    if isinstance(content, list):
-        text = "".join(
-            part if isinstance(part, str) else str(part.get("text", ""))
-            for part in content if isinstance(part, (str, dict))
+def _play_reply(request: tuple[str, str] | None):
+    if request is None:
+        return None, gr.skip()
+    text, character_name = request
+    character = CHARACTER_ASSETS.get(character_name, CHARACTER_ASSETS[UNKNOWN_SPEAKER])
+    try:
+        audio_path = synthesize_reply(
+            text, character["voice_gender"], WORKSPACE.root / "06_聊天整合" / "回覆語音",
         )
-    else:
-        text = content if isinstance(content, str) else str(content or "")
-    try:
-        audio_path = synthesize_reply(text, voice_mode, WORKSPACE.root / "06_聊天整合" / "回覆語音")
+        # WAV bytes can be played directly without Gradio probing the file with FFprobe.
+        wav_bytes = audio_path.read_bytes()
     except ReplySpeechError as error:
-        return None, str(error), 0.0
-    try:
-        with wave.open(str(audio_path), "rb") as audio:
-            duration = audio.getnframes() / audio.getframerate()
-    except (OSError, wave.Error, ZeroDivisionError):
-        duration = max(1.0, len(text) * 0.16)
-    return str(audio_path), "", duration
+        return None, str(error)
+    except OSError:
+        logger.exception("Could not read generated reply audio")
+        return None, "無法讀取本機回覆語音。"
+    return wav_bytes, ""
 
 
 def _run_turn(message, microphone, upload, history, conversation_id, query, speaker_filter):
@@ -418,7 +421,7 @@ def _run_turn(message, microphone, upload, history, conversation_id, query, spea
             "看到 Ready 後使用 http://127.0.0.1:7862/。本次錄音尚未完成分析。",
             "目前使用者：未知使用者", "聲音情緒（模型判斷）：未分析",
             "信心度：—", "尚未分析語音。", "", conversation_id, UNKNOWN_SPEAKER,
-            gr.update(), microphone, upload,
+            gr.update(), microphone, upload, None,
         )
     analysis = result.analysis
     transcript = analysis.transcript.effective_text if analysis and analysis.transcript else "尚未分析語音。"
@@ -427,10 +430,14 @@ def _run_turn(message, microphone, upload, history, conversation_id, query, spea
     confidence_status = _confidence_status(
         analysis.identity.classifier_scores if analysis and analysis.identity else None
     )
+    reply = result.history[-1] if result.history and not result.error else {}
+    speech_request = (reply["content"], speaker) if (
+        reply.get("role") == "assistant" and reply.get("content", "").strip()
+    ) else None
     return (
         result.history, result.error or "", result.user_status, result.emotion_status, confidence_status, transcript, record_id,
         result.conversation_id, speaker, gr.update(choices=_history_choices(query, speaker_filter), value=result.conversation_id),
-        None, None,
+        None, None, speech_request,
     )
 
 
@@ -475,18 +482,15 @@ def build_showcase_demo() -> gr.Blocks:
                 gr.HTML("<span id='voice-input-status' role='status'>點擊麥克風開始錄音。</span>")
                 status = gr.Markdown("", elem_classes=["message-panel"])
                 with gr.Row(elem_classes=["utility-row"]):
-                    voice_mode = gr.Radio(choices=[("溫柔女聲", "gentle"), ("中性聲線", "neutral")], value="gentle", label="回覆語音")
-                    play = gr.Button("重新播放語音")
-                    clear = gr.Button("清除目前內容")
+                    clear = gr.Button("清除目前內容", scale=0)
                 reply_audio = gr.Audio(
-                    label="回覆語音", type="filepath", format="wav",
-                    interactive=False, autoplay=True, elem_id="reply-audio",
+                    type="filepath", format="wav", visible=False, interactive=False,
                 )
-                speech_duration = gr.State(0.0)
+                speech_request = gr.State(None)
                 with gr.Accordion("查看這次語音分析與更正", open=False):
                     transcript = gr.Textbox(label="本次繁體中文轉寫", interactive=False, lines=3)
                     speaker = gr.Dropdown(choices=[*KNOWN_SPEAKERS, UNKNOWN_SPEAKER], value=UNKNOWN_SPEAKER, label="正確說話者")
-                    emotion = gr.Dropdown(choices=[(LABEL_TEXT[key], key) for key in PERSONAL_LABELS], value="calm", label="正確情緒")
+                    emotion = gr.Dropdown(choices=EMOTION_CHOICES, value="calm", label="正確情緒")
                     correction = gr.Textbox(label="正確逐字稿（可留白）", lines=2)
                     save = gr.Button("儲存更正並更新模型")
                     correction_status = gr.Markdown("")
@@ -499,20 +503,15 @@ def build_showcase_demo() -> gr.Blocks:
         delete_chat.click(_delete_chat, inputs=[conversation_state, history_search, speaker_filter], outputs=refresh_outputs).then(lambda: [], outputs=history_state).then(lambda: (None, None), outputs=[microphone, upload])
         send_event = send.click(
             _run_turn, inputs=[message, microphone, upload, history_state, conversation_state, history_search, speaker_filter],
-            outputs=[*refresh_outputs, microphone, upload], js=COMPANION_START_JS,
+            outputs=[*refresh_outputs, microphone, upload, speech_request], js=COMPANION_START_JS,
         )
         history_event = send_event.then(lambda h: h, inputs=history_view, outputs=history_state)
-        history_event.then(
-            _play_reply, inputs=[history_state, voice_mode], outputs=[reply_audio, status, speech_duration],
-        ).then(fn=None, inputs=speech_duration, outputs=[], js=COMPANION_SPEECH_JS, queue=False).then(
-            fn=None, inputs=status, outputs=[], js=COMPANION_FINISH_JS, queue=False,
-        )
+        history_event.success(
+            _play_reply, inputs=speech_request, outputs=[reply_audio, status],
+        ).success(fn=None, inputs=reply_audio, js=COMPANION_SPEECH_JS, queue=False)
         clear.click(lambda: ([], "", "目前使用者：未知使用者", "聲音情緒（模型判斷）：未分析", "信心度：—", "尚未分析語音。", "", None, UNKNOWN_SPEAKER, gr.update(value=None)), outputs=refresh_outputs).then(lambda: [], outputs=history_state).then(lambda: (None, None), outputs=[microphone, upload])
-        play.click(
-            _play_reply, inputs=[history_state, voice_mode], outputs=[reply_audio, status, speech_duration],
-        ).then(fn=None, inputs=speech_duration, outputs=[], js=COMPANION_SPEECH_JS, queue=False)
-        for action in (new_chat, delete_chat, clear, send):
-            action.click(lambda: None, outputs=reply_audio, queue=False)
-        history_picker.change(lambda: None, outputs=reply_audio, queue=False)
+        for action in (new_chat, delete_chat, clear):
+            action.click(fn=None, js=COMPANION_RESET_JS, queue=False)
+        history_picker.input(fn=None, js=COMPANION_RESET_JS, queue=False)
         save.click(_save_combined_correction, inputs=[record_state, speaker, emotion, correction], outputs=[correction_status, user_status, emotion_status, transcript])
     return demo

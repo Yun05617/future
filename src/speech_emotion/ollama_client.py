@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from speech_emotion.emotion_labels import emotion_label_text
 from speech_emotion.integrated_demo import CombinedAnalysis
 from speech_emotion.traditional_chinese import to_traditional_chinese
 
@@ -13,7 +14,7 @@ class OllamaUnavailableError(ConnectionError):
 
 
 def _chinese_emotion(label: object) -> str:
-    return {"positive": "正面", "negative": "負面", "calm": "平靜"}.get(str(label), "未提供")
+    return emotion_label_text(label, default="未提供")
 
 
 def build_system_prompt(analysis: CombinedAnalysis, memory_context: list[str] | None = None) -> str:

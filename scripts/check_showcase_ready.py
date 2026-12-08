@@ -1,4 +1,4 @@
-"""Confirm the running showcase has the updated portrait and voice-turn hooks."""
+"""Confirm the running showcase has animated characters and automatic speech."""
 
 import json
 from urllib.request import urlopen
@@ -15,8 +15,19 @@ def verify_showcase_config(config: dict) -> None:
     ]
     if not headers or "companion-turn-start" not in headers[0]["props"].get("js_on_load", ""):
         raise ValueError("An older showcase is still running: updated portrait is missing.")
+    header = headers[0]["props"]
+    if not all(marker in header.get("value", "") for marker in (
+        'id="character-config"', 'class="character-base"',
+        'class="character-talk"', 'class="character-blink"',
+    )) or "companion-speech-ready" not in header.get("js_on_load", ""):
+        raise ValueError("An older showcase is still running: animated characters are missing.")
     if not voice_turns or "companion-turn-start" not in (voice_turns[0].get("js") or ""):
         raise ValueError("An older showcase is still running: portrait fade hook is missing.")
+    if not any(event.get("api_name") == "_play_reply" and event.get("trigger_after") is not None
+               for event in config.get("dependencies", [])):
+        raise ValueError("Automatic reply speech is not connected to the chat turn.")
+    if '<audio id="reply-audio" hidden' not in header.get("value", ""):
+        raise ValueError("An older showcase is still running: the reply player should be hidden.")
 
 
 def verify_augmentation_config(config: dict) -> None:
