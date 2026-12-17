@@ -23,6 +23,20 @@ def features_for_path(path: Path) -> pd.Series:
     return extract_xlsr_embedding(samples, sample_rate)
 
 
+def calibrated_emotion_classifier(
+    *, cost: float = 1.0, gamma: str | float = "scale", folds: int = 2, ensemble: bool = False
+) -> Pipeline:
+    """Build the calibrated SVM shared by the baseline and the personal demo."""
+    return make_pipeline(
+        StandardScaler(),
+        CalibratedClassifierCV(
+            SVC(C=cost, gamma=gamma, kernel="rbf", class_weight="balanced", random_state=42),
+            cv=folds,
+            ensemble=ensemble,
+        ),
+    )
+
+
 def train_pipeline(manifest: pd.DataFrame, audio_root: Path) -> tuple[Pipeline, dict[str, float]]:
     """Train on train rows and measure macro F1 on validation rows."""
     feature_rows = [features_for_path(audio_root / path) for path in manifest["path"]]
@@ -37,14 +51,7 @@ def train_pipeline(manifest: pd.DataFrame, audio_root: Path) -> tuple[Pipeline, 
     if labels[train_mask].nunique() < 2:
         raise ValueError("training data needs at least two emotion classes")
 
-    pipeline = make_pipeline(
-        StandardScaler(),
-        CalibratedClassifierCV(
-            SVC(kernel="rbf", class_weight="balanced", random_state=42),
-            cv=2,
-            ensemble=False,
-        ),
-    )
+    pipeline = calibrated_emotion_classifier()
     pipeline.fit(feature_table.loc[train_mask], labels.loc[train_mask])
     validation_predictions = pipeline.predict(feature_table.loc[validation_mask])
     metrics = {

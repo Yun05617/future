@@ -19,6 +19,17 @@ def emotion_label_text(label: object, default: str = "未知") -> str:
     return LABEL_TEXT.get(canonical_emotion_label(str(label)), default)
 
 
-def emotion_tendency_text(label: object) -> str:
-    text = emotion_label_text(label, default="")
-    return f"{text}傾向" if text else "未分析"
+def emotion_tendency_text(label: object, scores: object = None) -> str:
+    canonical_label = canonical_emotion_label(str(label))
+    text = LABEL_TEXT.get(canonical_label)
+    if text is None:
+        return "未分析"
+    tendency = f"{text}傾向"
+    if not isinstance(scores, dict):
+        return tendency
+    score = scores.get(canonical_label)
+    if score is None and canonical_label == "angry":
+        score = scores.get(LEGACY_ANGER_LABEL)
+    if isinstance(score, (int, float)) and not isinstance(score, bool) and 0 <= score <= 1:
+        return f"{tendency} ({score:.2%})"
+    return tendency

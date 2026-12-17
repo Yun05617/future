@@ -1,6 +1,7 @@
 """Offline Chinese conversion using Microsoft NLS or Apple Foundation."""
 
 import ctypes
+import re
 import sys
 
 
@@ -45,4 +46,6 @@ def to_traditional_chinese(text: str) -> str:
         raise TraditionalChineseError("本機繁體轉換無法使用，請確認作業系統的中文支援") from error
     if not converted:
         raise TraditionalChineseError("本機繁體轉換沒有產生結果")
-    return str(converted)
+    # Windows NLS leaves the ambiguous 么 in common question words.
+    # Keep standalone uses such as 么妹 intact.
+    return re.sub(r"(?<=[什怎這那多要幹])么", "麼", str(converted))

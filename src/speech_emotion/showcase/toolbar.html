@@ -1,0 +1,35 @@
+<section class="chat-toolbar" aria-label="對話工具">
+  <button type="button" class="lens round" id="toggle-history" aria-label="顯示或收起歷史對話" title="歷史對話" aria-controls="history-sidebar">
+    <svg aria-hidden="true"><use href="#i-sidebar"/></svg>
+  </button>
+  <div class="chat-heading"><h1 id="conversation-title">新對話</h1><span id="live-state" role="status">本機模式</span></div>
+  <div class="lens tool-group">
+    <button type="button" id="sound-toggle" aria-label="自動播放回覆" title="自動播放回覆" aria-pressed="true">
+      <svg aria-hidden="true"><use href="#i-volume"/></svg>
+    </button>
+    <button type="button" id="inspect" aria-label="語音分析與更正" title="語音分析與更正" aria-controls="analysis-sheet" aria-expanded="false">
+      <svg aria-hidden="true"><use href="#i-chart"/></svg><span>語音分析</span>
+    </button>
+  </div>
+  <span id="character-config" hidden data-config="@config"></span>
+  <figure id="companion-avatar" class="companion-frame" data-avatar-state="ready" data-emotion="未分析" aria-hidden="false">
+    <button type="button" class="lens round" id="portrait" aria-label="放大或縮小對話角色" title="對話角色" aria-expanded="false">
+      <span class="character-stage">
+        <img class="character-base" src="@base" alt="目前對話使用者的 2D 動態角色" loading="eager" decoding="async">
+        <img class="character-talk" src="@talk" alt="" aria-hidden="true" decoding="async">
+        <img class="character-blink" src="@blink" alt="" aria-hidden="true" decoding="async">
+      </span>
+      <span class="character-name">未知使用者</span>
+    </button>
+  </figure>
+  <audio id="reply-audio" hidden preload="none"></audio>
+</section>
+<button type="button" class="lens replay" id="play-audio" hidden>播放這則回覆</button>
+<dialog id="confirm-delete" class="lens">
+  <h2>刪除這段對話？</h2>
+  <p>刪除後將無法還原聊天紀錄。</p>
+  <form method="dialog">
+    <button type="submit" value="keep" autofocus>取消</button>
+    <button type="submit" value="delete">刪除</button>
+  </form>
+</dialog>

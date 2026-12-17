@@ -30,7 +30,7 @@ from speech_emotion.personal_demo import (
     undo_last_correction_and_retrain,
     undo_last_manual_training_audio,
 )
-from speech_emotion.audio import denoise_and_normalize_audio
+from speech_emotion.audio import AudioValidationError, denoise_and_normalize_audio, normalize_audio_to_wav
 from speech_emotion.pitch_augmentation import PitchAugmentationError, export_pitch_batch
 from speech_emotion.integrated_demo import AnalysisServices, CombinedAnalysis, analyse_recording, correct_combined_analysis
 from speech_emotion.ollama_client import OllamaClient, OllamaUnavailableError
@@ -75,7 +75,13 @@ class _LocalIdentity:
 
 class _LocalEmotion:
     def predict(self, path: Path) -> dict[str, object]:
-        return predict_personal_demo(path, MODEL_PATH)
+        try:
+            with tempfile.TemporaryDirectory(prefix="emotion-input-") as directory:
+                normalized = Path(directory) / "normalized.wav"
+                normalize_audio_to_wav(path, normalized)
+                return predict_personal_demo(normalized, MODEL_PATH)
+        except AudioValidationError:
+            return {"status": "error", "message": "錄音檔無法使用，請重新錄製。"}
 
 
 _IDENTITY = _LocalIdentity()
@@ -305,7 +311,7 @@ def _analyse(microphone_path: str | None, uploaded_path: str | None) -> str:
     if not audio_path:
         return "### 分析失敗\n\n請先錄音或上傳音訊檔後再試。"
     try:
-        return format_analysis(predict_personal_demo(Path(audio_path), MODEL_PATH))
+        return format_analysis(_SERVICES.emotion.predict(Path(audio_path)))
     except PersonalDemoError:
         return format_analysis({"status": "error"})
     except Exception:
@@ -494,27 +500,43 @@ def _rebuild_speakers() -> str:
     return "\n".join(lines)
 
 
-def _save_combined_correction(record_id: str, speaker: str, emotion: str, transcript: str) -> tuple[str, str, str, str]:
+def _update_corrected_models(result, speaker, emotion):
+    retrain_note = ""
+    if result.processed_path and speaker in KNOWN_SPEAKERS:
+        enroll_speaker(result.processed_path, speaker, WORKSPACE)
+        existing = speaker_training_summary(WORKSPACE) or {}
+        samples = WORKSPACE.root / "01_原始音檔" / "身分辨識"
+        if any(len(list((samples / name).glob("*.wav"))) < 2 for name in existing.get("trained_classes", [])):
+            retrain_note = "\n\n已儲存說話者更正。缺少原有成員的訓練錄音，已保留現有聲紋模型。"
+        else:
+            rebuild_speaker_profiles(WORKSPACE, _IDENTITY.embedder)
+            retrain_note = "\n\n已用更正說話者更新聲紋範本，並在資料足夠時重新訓練身分分類器。"
+    if result.processed_path and emotion in PERSONAL_LABELS:
+        if MODEL_PATH.is_file() and min(training_counts(RECORDINGS_ROOT).values()) < 2:
+            return retrain_note + "\n\n已儲存情緒更正。四類訓練錄音尚未備齊，已保留現有情緒模型。"
+        try:
+            source = result.archive_path if result.archive_path.is_file() else result.processed_path
+            training = correct_analysis_and_retrain(
+                source, emotion, RECORDINGS_ROOT, MODEL_PATH
+            )
+            retrain_note += "\n\n已用更正情緒重新訓練情緒模型。"
+            retrain_note += _training_scope_note(training)
+        except PersonalDemoError as error:
+            retrain_note += f"\n\n情緒模型更新需要處理以下問題。{error}"
+    return retrain_note
+
+
+def _save_combined_correction(record_id: str, speaker: str, emotion: str, transcript: str, deferred=None) -> tuple[str, str, str, str]:
     if not record_id:
         return ("### 請先完成一次分析，再儲存更正。", "", "", "")
     try:
         result = correct_combined_analysis(record_id, speaker, emotion, transcript, WORKSPACE, _SERVICES)
         if transcript.strip():
             save_transcript_correction(record_id, transcript, WORKSPACE)
-        retrain_note = ""
-        if result.processed_path and speaker in KNOWN_SPEAKERS:
-            enroll_speaker(result.processed_path, speaker, WORKSPACE)
-            rebuild_speaker_profiles(WORKSPACE, _IDENTITY.embedder)
-            retrain_note = "\n\n已用更正說話者更新聲紋範本，並在資料足夠時重新訓練身分分類器。"
-        if result.processed_path and emotion in PERSONAL_LABELS:
-            try:
-                training = correct_analysis_and_retrain(
-                    result.processed_path, emotion, RECORDINGS_ROOT, MODEL_PATH
-                )
-                retrain_note += "\n\n已用更正情緒重新訓練情緒模型。"
-                retrain_note += _training_scope_note(training)
-            except PersonalDemoError as error:
-                retrain_note += f"\n\n情緒模型更新需要處理以下問題。{error}"
+        if deferred is not None:
+            deferred.append(result)
+            return ("### 更正已保存", "", "", transcript)
+        retrain_note = _update_corrected_models(result, speaker, emotion)
         formatted = _format_combined_analysis(result)
         return ("### 更正已保存" + retrain_note, formatted[1], formatted[2], transcript)
     except Exception as error:

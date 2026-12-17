@@ -6,7 +6,10 @@
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $python = Join-Path $root '.venv\Scripts\python.exe'
-if (!(Test-Path -LiteralPath $python)) {
+$stamp = Join-Path $root '.venv\.requirements-installed'
+$requirements = Join-Path $root 'requirements.txt'
+if (!(Test-Path -LiteralPath $python) -or ((Test-Path -LiteralPath $requirements) -and
+    (!(Test-Path -LiteralPath $stamp) -or (Get-FileHash -LiteralPath $requirements).Hash -ne (Get-FileHash -LiteralPath $stamp).Hash))) {
     Write-Host 'First launch: preparing the Windows Python environment...'
     & (Join-Path $root 'setup_windows.ps1')
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $python)) {
@@ -37,7 +40,9 @@ foreach ($port in $ports) {
 
 if (!$WorkspaceRoot) { $WorkspaceRoot = $env:VOICE_PROJECT_WORKSPACE }
 $existingWorkspace = Join-Path (Split-Path -Parent $root) '專題研究資料'
-if (!$WorkspaceRoot -and (Test-Path -LiteralPath (Join-Path $existingWorkspace '01_原始音檔'))) {
+# Prefer a bundled release over an adjacent legacy data directory.
+$includedModel = Join-Path $root 'workspace\03_語音身分辨識\learned_identity.npz'
+if (!$WorkspaceRoot -and !(Test-Path -LiteralPath $includedModel) -and (Test-Path -LiteralPath (Join-Path $existingWorkspace '01_原始音檔'))) {
     $WorkspaceRoot = $existingWorkspace
 }
 if (!$WorkspaceRoot) { $WorkspaceRoot = Join-Path $root 'workspace' }

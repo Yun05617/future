@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><style>
+:root { color-scheme:light dark }
+* { box-sizing:border-box }
+html,body { margin:0; width:100%; height:100%; background:transparent; overflow:hidden }
+button { padding:0; width:100%; height:100%; display:grid; place-items:center; border:0; border-radius:50%; background:transparent; color:#333538; cursor:pointer; transition:background .2s, color .2s, transform .35s cubic-bezier(.25,1.7,.5,1) }
+button:hover { background:rgba(255,255,255,.45) }
+button:active { transform:scale(.84) }
+button:focus-visible { outline:3px solid #6b7280; outline-offset:-3px }
+svg { width:24px; height:24px; stroke:currentColor; fill:none; stroke-width:1.7; stroke-linecap:round }
+.recording { background:#d0363c!important; box-shadow:inset 0 2px 5px #fff6; color:white }
+.recording svg { display:none }
+.recording::after { content:""; width:16px; height:16px; border-radius:4px; background:white }
+@media(prefers-color-scheme:dark){button{color:#fff}button:hover{background:#ffffff24}}
+@media(prefers-reduced-motion:reduce){button{transition:none;transform:none!important}}
+</style></head><body>
+<button id="record" type="button" aria-label="開始錄音" title="開始錄音"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8.4" y="2" width="7.2" height="13" rx="3.6"/><path d="M4.8 10.5v1a7.2 7.2 0 0 0 14.4 0v-1M12 18.7v3M9 22h6"/></svg></button>
+<script>
+const button = document.getElementById('record');
+const host = parent.document.querySelector('gradio-app');
+const root = host?.shadowRoot || parent.document;
+let pending = false, recorder = null, generation = 0;
+// A read-only analyser shares the recorder's stream. Never route the mic to
+// the speakers, and allow capture to continue if metering is unsupported.
+let releaseMeter = null, strongestRms = null;
+function monitor(stream) {
+    if (!window.AudioContext || matchMedia('(prefers-reduced-motion:reduce)').matches) return;
+    const bars = [...root.querySelectorAll('.pulse-lines path, .record-bars i')];
+    const light = root.querySelector('.voice-light');
+    let context, timer;
+    releaseMeter = () => {
+        clearInterval(timer);
+        light?.style.removeProperty('--power');
+        context?.close().catch(() => {});
+        for (const bar of bars) {
+            bar.removeAttribute('data-live');
+            bar.style.removeProperty('--level');
+        }
+        releaseMeter = null;
+    };
+    try {
+        context = new AudioContext();
+        const analyser = context.createAnalyser();
+        analyser.fftSize = 1024;
+        context.createMediaStreamSource(stream).connect(analyser);
+        const buffer = new Float32Array(analyser.fftSize);
+        const levels = [0,0,0,0,0];
+        timer = setInterval(() => {
+            if (context.state !== 'running') return;
+            analyser.getFloatTimeDomainData(buffer);
+            let sum = 0;
+            for (const sample of buffer) sum += sample * sample;
+            const rms = Math.sqrt(sum / buffer.length);
+            strongestRms = Math.max(strongestRms ?? 0, rms);
+            levels.unshift(Math.min(1, rms * 10));
+            levels.pop();
+            light?.style.setProperty('--power', Math.max(...levels).toFixed(2));
+            bars.forEach((bar, i) => {
+                const level = levels[i < 9 ? Math.abs(4-i) : i % levels.length];
+                bar.toggleAttribute('data-live', true);
+                bar.style.setProperty('--level', (.29 + .83 * level).toFixed(2));
+            });
+        }, 50);
+    } catch { releaseMeter(); }
+}
+function notify(state, message = '', preview = null) {
+    if (state !== 'recording') releaseMeter?.();
+    button.classList.toggle('recording', state === 'recording');
+    button.title = state === 'recording' ? '停止錄音' : '開始錄音';
+    button.setAttribute('aria-label', button.title);
+    parent.dispatchEvent(new CustomEvent('voice-capture', {detail:{state, message, preview, quiet:strongestRms !== null && strongestRms < .024}}));
+}
+function deliver(blob) {
+    const input = root.querySelector('#audio-input input[type=file]');
+    if (!input || !blob.size) {
+        notify('error', input ? '沒有收到聲音，請再試一次。' : '無法接收錄音，請移除上一段錄音再試一次。');
+        return;
+    }
+    const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
+    const data = new DataTransfer();
+    data.items.add(new File([blob], 'voice-message.' + ext, {type:blob.type}));
+    input.files = data.files;
+    notify('uploading', '正在處理錄音…', blob);
+    input.dispatchEvent(new Event('change', {bubbles:true,composed:true}));
+}
+function release(stream) { stream?.getTracks().forEach(track => track.stop()); }
+function cancel() {
+    generation++;
+    if (recorder?.state === 'recording') recorder.stop();
+    release(recorder?.stream);
+    recorder = null;
+    pending = false;
+    notify('idle');
+}
+async function toggle() {
+    if (recorder?.state === 'recording') {
+        notify('uploading', '正在處理錄音…');
+        recorder.stop();
+        return;
+    }
+    if (pending || root.querySelector('#workspace:is([data-busy],[data-file],[data-transfer])')) return;
+    const token = ++generation;
+    pending = true;
+    strongestRms = null;
+    notify('request', '請允許使用麥克風…');
+    let stream;
+    try {
+        // Request speech capture without forcing a sample rate on Bluetooth devices.
+        stream = await navigator.mediaDevices.getUserMedia({audio:{
+            channelCount:{ideal:1}, echoCancellation:{ideal:true},
+            noiseSuppression:{ideal:true}, autoGainControl:{ideal:true}
+        }});
+        if (token !== generation) { release(stream); return; }
+        const chunks = [];
+        const preferred = 'audio/webm;codecs=opus';
+        const options = MediaRecorder.isTypeSupported?.(preferred)
+            ? {mimeType:preferred, audioBitsPerSecond:128000} : {};
+        const active = recorder = new MediaRecorder(stream, options);
+        const track = stream.getAudioTracks()[0];
+        const interruption = () => {
+            if (token !== generation || recorder !== active) return;
+            cancel();
+            notify('error', '錄音中斷，請確認麥克風後再試一次。');
+        };
+        track.addEventListener('ended', interruption, {once:true});
+        active.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
+        active.onstop = () => {
+            release(stream);
+            if (token !== generation) return;
+            recorder = null;
+            pending = false;
+            deliver(new Blob(chunks, {type:active.mimeType || chunks[0]?.type || 'audio/webm'}));
+        };
+        active.onerror = interruption;
+        active.start();
+        notify('recording', track.label);
+        monitor(stream);
+    } catch(error) {
+        release(stream);
+        if (token !== generation) return;
+        recorder = null;
+        pending = false;
+        notify('error', error.name === 'NotAllowedError' ? '請在瀏覽器允許使用麥克風。' : '無法開啟麥克風，請檢查輸入裝置。');
+    }
+}
+button.addEventListener('click', toggle);
+window.addEventListener('cancel-capture', cancel);
+window.addEventListener('pagehide', cancel);
+</script></body></html>

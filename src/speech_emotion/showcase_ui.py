@@ -1,5 +1,6 @@
 """Full-page local chat workspace for the competition showcase."""
 
+from functools import wraps
 from html import escape
 import json
 import logging
@@ -11,7 +12,7 @@ from urllib.parse import quote
 import gradio as gr
 
 from speech_emotion.chat_memory import Conversation, ConversationStore
-from speech_emotion.emotion_labels import emotion_tendency_text
+from speech_emotion.emotion_labels import LABEL_TEXT, emotion_tendency_text
 from speech_emotion.personal_demo_ui import (
     EMOTION_CHOICES,
     KNOWN_SPEAKERS,
@@ -19,6 +20,7 @@ from speech_emotion.personal_demo_ui import (
     WORKSPACE,
     _SERVICES,
     _save_combined_correction,
+    _update_corrected_models,
 )
 from speech_emotion.ollama_client import OllamaClient
 from speech_emotion.reply_speech import ReplySpeechError, synthesize_reply
@@ -46,169 +48,35 @@ for _character in CHARACTER_ASSETS.values():
         "blink": _CHARACTER_ROOT / f"{_slug}-blink.png",
     })
 
-COMPANION_HEADER_CSS = """
-.companion-heading { display:grid; grid-template-columns:minmax(0,1fr) 220px; align-items:center; gap:24px; padding:8px 0 14px; }
-.companion-copy { min-width:0; color:var(--warm-text,#302b2a); }
-.companion-copy .eyebrow { display:block; margin-bottom:10px; color:var(--warm-primary,#bf6857); font-size:11px; font-weight:800; letter-spacing:0; }
-.companion-copy h1 { margin:0; font-size:26px; line-height:1.3; font-weight:700; letter-spacing:0; overflow-wrap:anywhere; }
-.companion-copy p { margin:10px 0 0; max-width:400px; color:var(--warm-muted,#7c716d); font-size:15px; line-height:1.7; letter-spacing:0; overflow-wrap:anywhere; }
-.companion-frame { box-sizing:border-box; width:220px; margin:0; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; pointer-events:none; }
-.character-stage { position:relative; width:100%; aspect-ratio:4/5; overflow:hidden; }
-.character-stage img { position:absolute; inset:0; display:block; width:100%; height:100%; object-fit:contain; object-position:center bottom; border-radius:0; mask-image:linear-gradient(to bottom,#000 0%,#000 84%,transparent 100%); transition:opacity 55ms linear,filter 180ms ease; }
-.character-base { opacity:1; }.character-talk,.character-blink { opacity:0; }
-.companion-frame[data-avatar-state="thinking"] .character-stage { animation:companion-breathe 1.8s ease-in-out infinite; }
-.companion-frame[data-avatar-state="speaking"] .character-stage { animation:companion-speak .72s ease-in-out infinite; }
-.companion-frame[data-emotion="正面傾向"] .character-stage img { filter:saturate(1.06) brightness(1.02); }
-.companion-frame[data-emotion="生氣傾向"] .character-stage img,
-.companion-frame[data-emotion="悲傷傾向"] .character-stage img { filter:saturate(.84) brightness(.96); }
-.companion-meta { display:block; margin-top:-6px; color:var(--warm-text,#302b2a); text-align:center; font-size:13px; font-weight:750; line-height:1.35; }
-@keyframes companion-breathe { 50% { transform:translateY(-2px); } }
-@keyframes companion-speak { 50% { transform:translateY(-1px) scale(1.004); } }
-@media (prefers-reduced-motion:reduce) { .character-stage { animation:none!important; } .character-stage img { transition:none; } }
-@media (max-width:480px) { .companion-heading { grid-template-columns:minmax(0,1fr) 128px; gap:14px; } .companion-frame { width:128px; } .companion-copy h1 { font-size:21px; } .companion-copy p { font-size:13px; margin-top:8px; } .companion-copy .eyebrow { font-size:10px; line-height:1.5; } }
-"""
+_UI = Path(__file__).with_name("showcase")
+_QUARTZ = _CHARACTER_ROOT.parent / "quartz-white.webp"
+_FONT_TC = _QUARTZ.parent / "fonts" / "NotoSansTC" / "NotoSansTC-Variable.woff2"
+_GLASS_MODULE = _UI / "vendor" / "liquid-glass" / "renderer.js"
 
-COMPANION_HEADER_JS = r"""
-const frame = element.querySelector('#companion-avatar');
-const audio = element.querySelector('#reply-audio');
-const base = frame.querySelector('.character-base');
-const talk = frame.querySelector('.character-talk');
-const blink = frame.querySelector('.character-blink');
-const nameLabel = frame.querySelector('.character-name');
-const config = JSON.parse(element.querySelector('#character-config').dataset.config);
-const controller = new AbortController();
-const options = {signal:controller.signal};
-let currentName = '未知使用者';
-let audioFrame = 0;
-let audioContext = null;
-let analyser = null;
 
-function rootScope() {
-    const host = document.querySelector('gradio-app');
-    return host && host.shadowRoot ? host.shadowRoot : document;
-}
-function setCharacter(requestedName) {
-    const nextName = config[requestedName] ? requestedName : '未知使用者';
-    if (nextName === currentName && base.src) return;
-    currentName = nextName;
-    const character = config[nextName];
-    base.src = character.base; talk.src = character.talk; blink.src = character.blink;
-    nameLabel.textContent = nextName;
-    frame.dataset.character = nextName;
-}
-function setState(state) {
-    frame.dataset.avatarState = state;
-    if (state !== 'speaking') talk.style.opacity = '0';
-}
-function setEmotion(value) {
-    frame.dataset.emotion = value || '未分析';
-}
-function setAudioLevel(level) {
-    const safeLevel = Math.max(0, Math.min(1, Number(level) || 0));
-    talk.style.opacity = frame.dataset.avatarState === 'speaking' && safeLevel > .08
-        ? String(Math.min(1, .2 + safeLevel * 1.15)) : '0';
-}
-function scheduleBlink() {
-    const delay = 2600 + Math.random() * 2600;
-    window.setTimeout(() => {
-        if (!element.isConnected) return;
-        if (frame.dataset.avatarState !== 'speaking') {
-            blink.style.opacity = '1';
-            window.setTimeout(() => { blink.style.opacity = '0'; }, 145);
-        }
-        scheduleBlink();
-    }, delay);
-}
-function stopAudioAnimation() {
-    if (audioFrame) cancelAnimationFrame(audioFrame);
-    audioFrame = 0; setAudioLevel(0);
-}
-function animateAudioLevel() {
-    if (frame.dataset.avatarState !== 'speaking') { stopAudioAnimation(); return; }
-    let level = .45 + Math.sin(performance.now() / 95) * .2;
-    if (analyser) {
-        const data = new Uint8Array(analyser.fftSize);
-        analyser.getByteTimeDomainData(data);
-        let sum = 0;
-        for (const sample of data) { const normalized = (sample - 128) / 128; sum += normalized * normalized; }
-        level = Math.min(1, Math.sqrt(sum / data.length) * 8);
-    }
-    setAudioLevel(level);
-    audioFrame = requestAnimationFrame(animateAudioLevel);
-}
-function stopSpeech() {
-    audio.pause();
-    if (audio.hasAttribute('src')) {
-        audio.removeAttribute('src');
-        audio.load();
-    }
-    stopAudioAnimation();
-    setState('ready');
-}
-audio.addEventListener('playing', () => {
-    setState('speaking');
-    if (!analyser && audioContext?.state === 'running') {
-        try {
-            const analyserNode = audioContext.createAnalyser();
-            analyserNode.fftSize = 256;
-            audioContext.createMediaElementSource(audio).connect(analyserNode);
-            analyserNode.connect(audioContext.destination);
-            analyser = analyserNode;
-        } catch (_) { /* The regular audio player can still speak without an analyser. */ }
-    }
-    stopAudioAnimation();
-    animateAudioLevel();
-}, options);
-for (const eventName of ['pause', 'ended', 'error']) {
-    audio.addEventListener(eventName, () => {
-        if (frame.dataset.avatarState === 'speaking') {
-            stopAudioAnimation();
-            setState('ready');
-        }
-    }, options);
-}
-function syncModel() {
-    const scope = rootScope();
-    const status = scope.querySelector('#chat-status');
-    const text = status ? status.innerText : '';
-    const userMatch = text.match(/目前使用者[：:]\s*([^\n]+)/);
-    if (userMatch) setCharacter(userMatch[1].trim());
-    const emotionMatch = text.match(/模型判斷[）)]?[：:]\s*([^\n]+)/);
-    if (emotionMatch) setEmotion(emotionMatch[1].trim());
-}
-setCharacter(currentName); setState('ready'); scheduleBlink(); syncModel();
-const scanTimer = window.setInterval(syncModel, 200);
-window.addEventListener('companion-turn-start', event => {
-    stopSpeech();
-    try {
-        audioContext ||= new AudioContext();
-        audioContext.resume().catch(() => {});
-    } catch (_) { /* The regular audio player handles autoplay. */ }
-    setState(event.detail.voice ? 'listening' : 'thinking');
-}, options);
-window.addEventListener('companion-speech-reset', stopSpeech, options);
-window.addEventListener('companion-speech-ready', event => {
-    stopSpeech();
-    syncModel();
-    if (!event.detail.file?.url) return;
-    audio.src = event.detail.file.url;
-    audio.play().catch(error => {
-        if (error.name !== 'AbortError') console.warn('Reply audio could not play:', error);
-    });
-}, options);
-const observer = new MutationObserver(() => {
-    if (!element.isConnected) {
-        controller.abort();
-        observer.disconnect();
-        clearInterval(scanTimer);
-        stopSpeech();
-        audioContext?.close().catch(() => {});
-        return;
-    }
-    syncModel();
-});
-observer.observe(rootScope(), {childList:true, subtree:true, characterData:true});
-"""
+def _asset(name: str) -> str:
+    return (_UI / name).read_text(encoding="utf-8")
+
+
+def _asset_url(path: Path) -> str:
+    return "/gradio_api/file=" + quote(path.as_posix(), safe="/:")
+
+
+COMPANION_HEADER_CSS = _asset("companion.css")
+COMPANION_HEADER_JS = "\n".join(
+    _asset(name) for name in ("companion.js", "interactions.js", "optics.js", "liquid.js")
+).replace("@glass_renderer", _asset_url(_GLASS_MODULE))
+SHOWCASE_CSS = (
+    _asset("glass.css")
+    .replace("@quartz", _asset_url(_QUARTZ))
+    .replace("@font_tc", _asset_url(_FONT_TC))
+)
+BROWSER_RECORDER_DOCUMENT = _asset("recorder.html")
+BROWSER_RECORDER_HTML = (
+    '<iframe id="browser-recorder-frame" title="語音輸入" allow="microphone" '
+    f'srcdoc="{escape(BROWSER_RECORDER_DOCUMENT, quote=True)}"></iframe>'
+)
+
 
 COMPANION_START_JS = """(message, microphone, upload, history, conversationId, query, speakerFilter) => {
     window.dispatchEvent(new CustomEvent('companion-turn-start', {detail:{voice:Boolean(microphone || upload)}}));
@@ -224,93 +92,44 @@ COMPANION_SPEECH_JS = """(file) => {
 }"""
 
 
+TURN_DONE_JS = """(error) => {
+    window.dispatchEvent(new CustomEvent('turn-done', {detail:{error}}));
+    return [];
+}"""
+
+
+def _attachment_js(source: str) -> str:
+    return """(file) => {
+        window.dispatchEvent(new CustomEvent('attachment-change', {detail:{file, source:'@source'}}));
+        return [];
+    }""".replace("@source", source)
+
+
+def _fragment(name: str, elem_id: str) -> gr.HTML:
+    return gr.HTML(_asset(name + ".html"), elem_id=elem_id, apply_default_css=False)
+
+
+def _reading(label, value, icon, elem_id):
+    return gr.HTML(_metric(label, value, icon), elem_id=elem_id, apply_default_css=False, min_width=0)
+
+
 def _companion_header() -> str:
     """Build the layered five-character companion stage."""
     asset_paths = [character[state] for character in CHARACTER_ASSETS.values() for state in ("base", "talk", "blink")]
     missing = [path for path in asset_paths if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"Missing 2D character assets: {', '.join(map(str, missing))}")
-    gr.set_static_paths(paths=asset_paths)
+    gr.set_static_paths(paths=[*asset_paths, _QUARTZ, _GLASS_MODULE, _FONT_TC])
     config = {
-        name: {
-            **{state: "/gradio_api/file=" + quote(character[state].as_posix(), safe="/:") for state in ("base", "talk", "blink")},
-        }
+        name: {state: _asset_url(character[state]) for state in ("base", "talk", "blink")}
         for name, character in CHARACTER_ASSETS.items()
     }
     default = config["未知使用者"]
     encoded_config = escape(json.dumps(config, ensure_ascii=False), quote=True)
-    return (
-        '<section class="companion-heading" aria-label="對話夥伴">'
-        '<div class="companion-copy"><span class="eyebrow">VOICE · IDENTITY · EMOTION</span>'
-        '<h1>開始一段對話</h1><p>我在這裡，陪你把想說的話慢慢說完。</p></div>'
-        f'<span id="character-config" hidden data-config="{encoded_config}"></span>'
-        '<figure class="companion-frame" id="companion-avatar" data-avatar-state="ready" data-emotion="未分析" aria-hidden="false">'
-        '<div class="character-stage">'
-        f'<img class="character-base" src="{escape(default["base"], quote=True)}" alt="目前對話使用者的 2D 動態角色" loading="eager" decoding="async">'
-        f'<img class="character-talk" src="{escape(default["talk"], quote=True)}" alt="" aria-hidden="true" decoding="async">'
-        f'<img class="character-blink" src="{escape(default["blink"], quote=True)}" alt="" aria-hidden="true" decoding="async">'
-        '</div><figcaption class="companion-meta character-name">未知使用者</figcaption></figure>'
-        '<audio id="reply-audio" hidden preload="none"></audio></section>'
-    )
-
-SHOWCASE_CSS = """
-:root { color-scheme:light dark; --warm-bg:#f6f1eb; --warm-panel:#fffdfa; --warm-side:#eee6de; --warm-text:#302b2a; --warm-muted:#7c716d; --warm-primary:#bf6857; --warm-line:rgba(92,70,62,.15); --warm-shadow:0 18px 55px rgba(84,60,51,.10); }
-html,body,#root,gradio-app,.gradio-container,.gradio-container > .main { background:var(--warm-bg)!important; color:var(--warm-text)!important; font-family:-apple-system,BlinkMacSystemFont,"PingFang TC","Noto Sans TC",sans-serif!important; }
-.gradio-container { width:100%!important; max-width:none!important; min-height:100vh!important; margin:0!important; padding:0!important; }.gradio-container > .main { width:100%!important; max-width:none!important; margin:0!important; padding:0!important; }
-#workspace { display:flex!important; flex-wrap:nowrap!important; width:100%!important; min-height:100vh!important; gap:0!important; }
-#history-sidebar { flex:0 0 272px!important; min-height:100vh!important; padding:26px 18px!important; background:var(--warm-side)!important; border-right:1px solid var(--warm-line)!important; }
-#history-sidebar h2 { margin:0 0 6px!important; font-size:1.25rem!important; letter-spacing:-.03em; } #history-sidebar p { margin:0 0 18px!important; color:var(--warm-muted)!important; font-size:.85rem!important; }
-#brand-card { display:flex!important; align-items:center!important; gap:12px!important; margin-bottom:20px!important; padding:14px 15px!important; border:1px solid var(--warm-line)!important; border-radius:18px!important; background:color-mix(in srgb, var(--warm-panel) 76%, transparent)!important; box-shadow:var(--warm-shadow)!important; }
-#brand-card .brand-icon { display:grid; place-items:center; flex:0 0 42px; width:42px; height:42px; border-radius:13px; background:var(--warm-primary); color:#fff; font-size:1.25rem; font-weight:700; }
-#brand-card h2 { margin:0!important; font-size:1.02rem!important; line-height:1.35!important; letter-spacing:-.025em; } #brand-card p { margin:3px 0 0!important; font-size:.76rem!important; line-height:1.35!important; }
-#history-sidebar button { width:100%!important; } #history-sidebar .wrap { margin-top:10px!important; }
-#history-list { margin-top:12px!important; } #history-list label { font-size:.82rem!important; color:var(--warm-muted)!important; }
-#delete-history { margin-top:8px!important; color:var(--warm-primary)!important; border:1px solid color-mix(in srgb, var(--warm-primary) 38%, transparent)!important; background:transparent!important; }
-#chat-main { flex:1 1 0!important; width:auto!important; min-width:0!important; min-height:100vh!important; padding:30px clamp(24px,5vw,88px) 120px!important; background:var(--warm-bg)!important; }
-#chat-header { display:flex!important; flex-direction:column!important; width:100%!important; gap:12px!important; margin:0 auto 14px!important; max-width:1120px!important; }
-#companion-header { width:100%!important; min-width:0!important; padding:0!important; border:0!important; background:transparent!important; }
-.conversation-heading { min-width:0; padding:15px 18px; border:1px solid var(--warm-line); border-radius:18px; background:color-mix(in srgb, var(--warm-panel) 70%, transparent); box-shadow:0 8px 24px rgba(84,60,51,.05); }
-.conversation-heading .eyebrow { display:block; margin-bottom:5px; color:var(--warm-primary); font-size:.68rem; font-weight:800; letter-spacing:.14em; }
-.conversation-heading h1 { white-space:nowrap; }
-.status-chip { display:block; padding:0; border:0; border-radius:0; background:transparent; color:var(--warm-muted); font-size:.86rem; white-space:nowrap; }
-#chat-status { display:grid!important; grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) minmax(0,.8fr); align-items:center!important; width:100%!important; gap:8px 20px!important; padding:10px 0!important; border-top:1px solid var(--warm-line)!important; border-bottom:1px solid var(--warm-line)!important; }
-#chat-header #chat-status .message-panel { min-width:0!important; min-height:0!important; padding:0!important; border:0!important; background:transparent!important; box-shadow:none!important; }
-#identity-confidence { text-align:right; }
-#chat-status .prose { margin:0!important; }
-#chat-status .status-chip { white-space:normal!important; overflow-wrap:anywhere; }
-#chat-header > .message-panel .prose, #chat-header > .message-panel .markdown { margin:0!important; }
-#showcase-chat { width:100%!important; max-width:1120px!important; height:clamp(340px,62vh,720px)!important; min-height:300px!important; margin:0 auto!important; border:1px solid var(--warm-line)!important; border-radius:22px!important; background:color-mix(in srgb, var(--warm-panel) 82%, transparent)!important; box-shadow:var(--warm-shadow)!important; } #showcase-chat .wrap { border:0!important; background:transparent!important; } #showcase-chat .message { border-radius:18px!important; } #showcase-chat .message.user { background:rgba(191,104,87,.14)!important; }
-#input-dock { position:sticky!important; bottom:14px!important; z-index:5!important; align-items:center!important; width:100%!important; max-width:1120px!important; margin:14px auto 0!important; padding:8px!important; border:1px solid var(--warm-line)!important; border-radius:20px!important; background:color-mix(in srgb, var(--warm-panel) 94%, transparent)!important; box-shadow:var(--warm-shadow)!important; backdrop-filter:blur(18px); } #input-dock > .form { min-width:0!important; } #input-dock .block { min-width:0!important; } #input-dock textarea { min-height:42px!important; height:42px!important; }
-#input-dock #audio-input { display:none!important; } #input-dock #upload-input { flex:0 0 44px!important; width:44px!important; min-width:44px!important; max-width:44px!important; height:44px!important; overflow:hidden!important; border:0!important; } #audio-input label,#upload-input label { display:none!important; }
-#browser-recorder { flex:0 0 48px!important; width:48px!important; min-width:48px!important; height:48px!important; } #browser-recorder iframe { display:block!important; width:48px!important; height:48px!important; border:0!important; overflow:hidden!important; }
-#input-dock #upload-input .upload-container { width:44px!important; min-width:44px!important; min-height:44px!important; height:44px!important; padding:0!important; border:0!important; border-radius:50%!important; background:transparent!important; } #input-dock #upload-input [data-testid="upload-text"] { font-size:0!important; } #input-dock #upload-input [data-testid="upload-text"]::before { content:"＋"; color:var(--warm-text); font-size:28px; font-weight:300; } #input-dock #upload-input [data-testid="upload-icon"] { display:none!important; } #input-dock #upload-input .file-preview { max-height:44px!important; overflow:hidden!important; }
-#voice-recorder-status { display:block!important; min-height:18px!important; margin:5px 4px 0!important; color:var(--warm-muted)!important; font-size:.78rem!important; line-height:1.35!important; }
-#input-dock button.primary { flex:0 0 44px!important; width:44px!important; min-width:44px!important; height:44px!important; min-height:44px!important; padding:0!important; border-radius:50%!important; font-size:0!important; } #input-dock button.primary::after { content:"↑"; font-size:24px; line-height:1; }
-.utility-row { margin:8px 0!important; align-items:center!important; } .utility-row button { min-height:34px!important; font-size:.85rem!important; }.message-panel { min-height:0!important; padding:0!important; border:0!important; background:transparent!important; }
-.gradio-container button { border-radius:12px!important; min-height:40px; font-weight:650!important; }.gradio-container button.primary { background:var(--warm-primary)!important; border:0!important; }
-/* Gradio's queue badge is useful while debugging, but competes with the chat in the public demo. */
-.progress-text, .queue-status, [data-testid="queue-status"], .eta-bar { display:none!important; }
-@media (max-width: 760px) { #workspace { flex-direction:column!important; flex-wrap:nowrap!important; } #history-sidebar { flex:auto!important; min-height:auto!important; border-right:0!important; border-bottom:1px solid var(--warm-line)!important; } #chat-main { min-height:auto!important; padding:18px 14px 90px!important; } #chat-header { flex-direction:column!important; } .conversation-heading h1 { white-space:normal!important; } #showcase-chat { height:52vh!important; } }
-@media (prefers-color-scheme: dark) { :root { --warm-bg:#211e1d; --warm-panel:#2c2827; --warm-side:#292421; --warm-text:#fbf5f1; --warm-muted:#cbbdb5; --warm-line:rgba(255,236,227,.15); } #input-dock { background:color-mix(in srgb, var(--warm-panel) 94%, transparent)!important; } }
-"""
-
-BROWSER_RECORDER_DOCUMENT = """<!doctype html>
-<html lang="zh-Hant"><head><meta charset="utf-8"><style>
-html,body{margin:0;width:48px;height:48px;background:transparent;overflow:hidden}button{width:48px;height:48px;border:0;border-radius:50%;background:transparent;color:#302b2a;font-size:20px;cursor:pointer;transition:background .16s,color .16s}button.recording{background:#bf6857;color:#fff}button:focus-visible{outline:2px solid #7b3e32;outline-offset:2px}
-</style></head><body><button id="record" type="button" aria-label="開始錄音" title="開始錄音">🎙</button><script>
-let stream=null, recorder=null, chunks=[];
-const button=document.getElementById('record');
-function setButton(recording){button.classList.toggle('recording',recording);button.textContent=recording?'■':'🎙';button.setAttribute('aria-label',recording?'停止錄音':'開始錄音');button.title=recording?'停止錄音':'開始錄音'}
-function setStatus(text){const root=window.parent.document;const host=root.querySelector('gradio-app');const scope=host&&host.shadowRoot?host.shadowRoot:root;const status=scope.querySelector('#voice-input-status');if(status)status.textContent=text}
-function deliver(blob){const root=window.parent.document;const host=root.querySelector('gradio-app');const scope=host&&host.shadowRoot?host.shadowRoot:root;const input=scope.querySelector('#audio-input input[type=file]');if(!input){setStatus('無法接收錄音，請重新整理頁面。');return}const file=new File([blob],'voice-message.webm',{type:'audio/webm'});const data=new DataTransfer();data.items.add(file);input.files=data.files;input.dispatchEvent(new Event('change',{bubbles:true,composed:true}));setStatus('錄音已完成，按送出即可分析。')}
-async function toggle(){if(recorder&&recorder.state==='recording'){setStatus('正在完成錄音…');recorder.stop();return}try{setStatus('正在要求麥克風權限…');stream=await navigator.mediaDevices.getUserMedia({audio:true});chunks=[];recorder=new MediaRecorder(stream);recorder.ondataavailable=e=>chunks.push(e.data);recorder.onstop=()=>{const blob=new Blob(chunks,{type:'audio/webm'});if(blob.size)deliver(blob);else setStatus('沒有收到聲音，請再試一次。');stream.getTracks().forEach(track=>track.stop());setButton(false)};recorder.start();setButton(true);setStatus('正在錄音，再按一次即可停止。')}catch(error){setButton(false);setStatus(error&&error.name==='NotAllowedError'?'請允許瀏覽器使用麥克風後再試一次。':'無法啟動麥克風。')}}
-button.addEventListener('click',toggle);
-</script></body></html>"""
-
-BROWSER_RECORDER_HTML = (
-    '<iframe id="browser-recorder-frame" title="語音輸入" allow="microphone" '
-    f'srcdoc="{escape(BROWSER_RECORDER_DOCUMENT, quote=True)}"></iframe>'
-)
+    header = _asset("toolbar.html").replace("@config", encoded_config)
+    for state, url in default.items():
+        header = header.replace("@" + state, escape(url, quote=True))
+    return header
 
 
 def _history_choices(query: str = "", speaker: str = _ALL_SPEAKERS) -> list[tuple[str, str]]:
@@ -319,8 +138,10 @@ def _history_choices(query: str = "", speaker: str = _ALL_SPEAKERS) -> list[tupl
     return [(to_traditional_chinese(f"{item.speaker} · {item.title or '新對話'}"), item.id) for item in conversations]
 
 
-def _history_update(query: str, speaker: str):
-    return gr.update(choices=_history_choices(query, speaker), value=None)
+def _history_selection(query: str, speaker: str, current_id: str | None):
+    choices = _history_choices(query, speaker)
+    selected = current_id if any(value == current_id for _, value in choices) else None
+    return gr.update(choices=choices, value=selected)
 
 
 def _confidence_status(classifier_scores: dict | None) -> str:
@@ -337,26 +158,34 @@ def _confidence_status(classifier_scores: dict | None) -> str:
     return f"信心度：{max(values):.2%}"
 
 
-def _record_confidence(record_id: str | None) -> str:
+def _analysis_record(record_id: object) -> dict:
     if not isinstance(record_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", record_id):
-        return _confidence_status(None)
+        return {}
     path = WORKSPACE.root / "05_完整分析紀錄" / "records" / f"{record_id}.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return _confidence_status(None)
-    identity = payload.get("identity") if isinstance(payload, dict) else None
-    return _confidence_status(identity.get("classifier_scores") if isinstance(identity, dict) else None)
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def _conversation_status(conversation: Conversation) -> tuple[str, str, str, str]:
     latest_turn = conversation.voice_turns[-1] if conversation.voice_turns else {}
-    emotion = latest_turn.get("emotion") if latest_turn else None
-    emotion_text = emotion_tendency_text(emotion)
+    record = _analysis_record(latest_turn.get("record_id"))
+    emotion = record.get("emotion")
+    scores = emotion.get("scores") if isinstance(emotion, dict) else None
+    emotion_text = emotion_tendency_text(latest_turn.get("emotion"), scores)
+    identity = record.get("identity")
+    classifier_scores = identity.get("classifier_scores") if isinstance(identity, dict) else None
+    if isinstance(emotion, dict):
+        if "model_emotion" in emotion and emotion.get("emotion") in LABEL_TEXT:
+            emotion_text = LABEL_TEXT[emotion["emotion"]] + "（已更正）"
+        if emotion.get("speaker_corrected"):
+            classifier_scores = None
     transcript = to_traditional_chinese(str(latest_turn.get("transcript") or "尚未分析語音。"))
     return (
         f"目前使用者：{conversation.speaker}", f"聲音情緒（模型判斷）：{emotion_text}",
-        _record_confidence(latest_turn.get("record_id")), transcript,
+        _confidence_status(classifier_scores), transcript,
     )
 
 
@@ -371,10 +200,21 @@ def _load_chat(conversation_id: str | None, query: str, speaker_filter: str):
     conversation = _STORE.load_conversation(conversation_id or "")
     if conversation is None:
         return _new_chat(query, speaker_filter)
+    # Older versions saved a correction to the analysis only. Restore it on display.
+    for turn in conversation.voice_turns:
+        rid = turn.get("record_id")
+        saved = _analysis_record(rid).get("transcript") if rid else None
+        if isinstance(saved, dict) and saved.get("corrected_text"):
+            _STORE.apply_voice_edit(conversation, rid, conversation.speaker, turn.get("emotion"),
+                                    to_traditional_chinese(saved["corrected_text"]))
     user_status, emotion_status, confidence_status, transcript = _conversation_status(conversation)
+    latest_turn = conversation.voice_turns[-1] if conversation.voice_turns else {}
+    record_id = latest_turn.get("record_id") or ""
+    if not isinstance(record_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", record_id):
+        record_id = ""
     return (
-        traditional_chat_history(conversation.messages), "", user_status, emotion_status, confidence_status, transcript, "", conversation.id,
-        conversation.speaker, gr.update(choices=_history_choices(query, speaker_filter), value=conversation.id),
+        traditional_chat_history(conversation.messages), "", user_status, emotion_status, confidence_status, transcript, record_id, conversation.id,
+        conversation.speaker, _history_selection(query, speaker_filter, conversation.id),
     )
 
 
@@ -425,7 +265,7 @@ def _run_turn(message, microphone, upload, history, conversation_id, query, spea
         )
     analysis = result.analysis
     transcript = analysis.transcript.effective_text if analysis and analysis.transcript else "尚未分析語音。"
-    record_id = analysis.record_id if analysis else ""
+    record_id = analysis.record_id if analysis and (microphone or upload) else ""
     speaker = result.user_status.removeprefix("目前使用者：")
     confidence_status = _confidence_status(
         analysis.identity.classifier_scores if analysis and analysis.identity else None
@@ -436,82 +276,246 @@ def _run_turn(message, microphone, upload, history, conversation_id, query, spea
     ) else None
     return (
         result.history, result.error or "", result.user_status, result.emotion_status, confidence_status, transcript, record_id,
-        result.conversation_id, speaker, gr.update(choices=_history_choices(query, speaker_filter), value=result.conversation_id),
+        result.conversation_id, speaker, _history_selection(query, speaker_filter, result.conversation_id),
         None, None, speech_request,
     )
+
+
+def _metric(label: str, status: str, icon: str) -> str:
+    """Keep the model's existing display values separate from layout and icons."""
+    value = status.partition("：")[2] or status or "—"
+    return (
+        f'<div class="metric"><svg aria-hidden="true"><use href="#i-{icon}"/></svg>'
+        f'<span><span class="metric-label">{label}</span>'
+        f'<span class="metric-reading">{escape(value)}</span></span></div>'
+    )
+
+
+def _analysis_view(record_id: str, emotion_status: str):
+    """Use the selected recording's persisted scores, never a chat response."""
+    stored = _analysis_record(record_id)
+    result = stored.get("emotion")
+    scores = result.get("scores") if isinstance(result, dict) else None
+    rows = []
+    predicted = next((key for key, name in LABEL_TEXT.items() if name + "傾向" in emotion_status), None)
+    if isinstance(result, dict) and result.get("emotion") in LABEL_TEXT:
+        predicted = result["emotion"]
+    original = result.get("model_emotion", predicted) if isinstance(result, dict) else predicted
+    for key, name in LABEL_TEXT.items():
+        score = scores.get(key) if isinstance(scores, dict) else None
+        if key == "angry" and score is None and isinstance(scores, dict):
+            score = scores.get("negative")
+        if isinstance(score, (float, int)) and not isinstance(score, bool) and 0 <= score <= 1:
+            marker = " data-primary" if key == original else ""
+            rows.append(
+                f'<div class="score" data-mood="{key}"{marker}><span>{name}</span>'
+                f'<meter min="0" max="1" value="{score}" aria-label="{name}"></meter>'
+                f'<span>{score:.2%}</span></div>'
+            )
+    if rows:
+        breakdown = '<h3>原始情緒分布</h3>' + "".join(rows)
+    elif record_id:
+        breakdown = '<p>這筆紀錄沒有可顯示的情緒分數。</p>'
+    else:
+        breakdown = '<p>錄音或上傳音檔並送出後，就能查看各種情緒的分數與逐字稿。</p>'
+    return breakdown, predicted, bool(stored and stored.get("status", "ok") == "ok")
+
+
+def _present(callback):
+    """Decorate the three readings without coupling the chat service to HTML."""
+    @wraps(callback)
+    def render(*args):
+        history, status, user, mood, confidence, transcript, record_id, chat_id, speaker, choices, *tail = callback(*args)
+        breakdown, predicted, can_correct = _analysis_view(record_id, mood)
+        return (
+            history, status, _metric("目前使用者", user, "user"),
+            _metric("聲音情緒", mood, "mood"), _metric("身分信心度", confidence, "id"),
+            transcript, record_id, chat_id, speaker, choices,
+            breakdown, predicted, transcript if can_correct else "", "", gr.update(interactive=can_correct), *tail,
+        )
+    return render
+
+
+def _correct_turn(record_id, speaker, emotion, correction, deferred=None):
+    """Do not replace the compact toolbar with the back office's full report."""
+    if not _analysis_record(record_id) or emotion not in LABEL_TEXT:
+        return "請先選取一段有分析結果的錄音，並選擇正確情緒。", *(gr.skip() for _ in range(4))
+    summary, _, _, _ = _save_combined_correction(record_id, speaker, emotion, correction, deferred)
+    if not summary.startswith("### 更正已保存"):
+        return summary, *(gr.skip() for _ in range(4))
+    return (
+        summary, _metric("目前使用者", speaker, "user"),
+        _metric("聲音情緒", LABEL_TEXT[emotion] + "（已更正）", "mood"),
+        _metric("身分信心度", "—", "id"), correction.strip() or gr.skip(),
+    )
+
+
+def _save_turn_and_refresh(record_id, speaker, emotion, correction, chat_id, query, speaker_filter):
+    """Publish the saved turn before the optional, slower classifier update."""
+    def notice(message, enabled=True):
+        return (message, *(gr.skip() for _ in range(8)), gr.update(interactive=enabled))
+
+    record = _analysis_record(record_id)
+    chat = _STORE.load_conversation(chat_id or "")
+    if (record.get("status") != "ok" or not isinstance(record.get("identity"), dict)
+            or not isinstance(record.get("emotion"), dict) or not chat or not chat.voice_turns
+            or chat.voice_turns[-1].get("record_id") != record_id):
+        yield notice("請重新選取含有錄音的對話，再試一次。")
+        return
+    turn = chat.voice_turns[-1]
+    previous = (record.get("transcript") or {}).get("corrected_text") or turn.get("transcript") or ""
+    edited = (correction or "").strip()
+    text = to_traditional_chinese(edited) if edited else previous
+    new_speaker = speaker if speaker != record["identity"].get("speaker") and speaker in KNOWN_SPEAKERS else None
+    new_emotion = emotion if emotion != record["emotion"].get("emotion") else None
+    if not speaker or emotion not in LABEL_TEXT:
+        yield notice("請選擇說話者與情緒。")
+        return
+    if speaker == record["identity"].get("speaker") and not new_emotion and text == previous == turn.get("transcript"):
+        yield notice("內容沒有變更。請編輯逐字稿或更改選項後再儲存。")
+        return
+    yield notice("正在儲存更正…", False)
+    deferred = []
+    try:
+        summary = _correct_turn(record_id, speaker, emotion, text if text != previous else "", deferred)[0]
+        if not deferred:
+            logger.warning("Failed to persist voice correction: %s", summary)
+            yield notice("無法儲存更正，請檢查分析紀錄和原始轉寫檔是否完整。")
+            return
+        _STORE.correct_voice_turn(chat_id, record_id, speaker, emotion, text)
+        refreshed = _present(_load_chat)(chat_id, query, speaker_filter)
+    except Exception:
+        logger.exception("Could not synchronize voice correction")
+        yield notice("無法同步對話，請重新選取對話後再試。")
+        return
+    models = "與".join(n for n, value in (("身分", new_speaker), ("情緒", new_emotion)) if value)
+    message = "更正已儲存，對話已同步。" + (f"正在更新{models}模型…" if models else "")
+    yield (message, *refreshed[2:6], refreshed[0], refreshed[9], refreshed[10], refreshed[12],
+           gr.update(interactive=not models))
+    if models:
+        try:
+            note = _update_corrected_models(deferred[0], new_speaker, new_emotion)
+            yield notice("更正已儲存。" + (note or "缺少處理後的錄音，未更新模型。"))
+        except Exception:
+            logger.exception("Classifier update failed after saving correction")
+            yield notice(f"更正已儲存，但{models}模型未完成更新。請到訓練後台檢查錄音。")
 
 
 def build_showcase_demo() -> gr.Blocks:
     """Build the public-facing local competition chat workspace."""
     with gr.Blocks(title="具身分辨識與情緒感知的聊天機器人") as demo:
         with gr.Row(elem_id="workspace"):
-            with gr.Column(elem_id="history-sidebar", scale=2):
-                gr.HTML("<div id='brand-card'><div class='brand-icon' aria-hidden='true'>✦</div><div><h2>具身分辨識與情緒感知的聊天機器人</h2><p>本機端語音身分與情緒感知</p></div></div>")
-                new_chat = gr.Button("＋ 新增對話", variant="primary")
-                history_search = gr.Textbox(label="搜尋歷史對話", placeholder="搜尋內容、逐字稿或標題")
-                speaker_filter = gr.Dropdown(
-                    choices=[_ALL_SPEAKERS, *KNOWN_SPEAKERS, UNKNOWN_SPEAKER], value=_ALL_SPEAKERS,
-                    label="篩選使用者",
+            with gr.Column(elem_id="history-sidebar", min_width=0):
+                _fragment("brand", "brand-block")
+                new_chat = gr.Button("新增對話", elem_id="new-chat", variant="primary")
+                history_search = gr.Textbox(
+                    label="搜尋歷史對話", placeholder="搜尋對話", show_label=False,
+                    elem_id="history-search", max_lines=1, container=False,
                 )
-                history_picker = gr.Radio(choices=_history_choices(), label="歷史對話", elem_id="history-list")
-                delete_chat = gr.Button("刪除選取對話", variant="secondary", elem_id="delete-history")
-                gr.Markdown("[模型管理與訓練後台](http://127.0.0.1:7860/)")
-            with gr.Column(elem_id="chat-main", scale=7):
-                with gr.Column(elem_id="chat-header"):
-                    gr.HTML(
-                        _companion_header(), elem_id="companion-header",
-                        css_template=COMPANION_HEADER_CSS, apply_default_css=False,
-                        js_on_load=COMPANION_HEADER_JS,
+                with gr.Row(elem_id="archive-controls"):
+                    gr.HTML('<h2>歷史對話</h2>', apply_default_css=False, min_width=0)
+                    speaker_filter = gr.Dropdown(
+                        choices=[_ALL_SPEAKERS, *KNOWN_SPEAKERS, UNKNOWN_SPEAKER], value=_ALL_SPEAKERS,
+                        label="篩選使用者", show_label=False, filterable=False, container=False,
+                        elem_id="speaker-filter", min_width=0,
                     )
-                    with gr.Row(elem_id="chat-status"):
-                        user_status = gr.Markdown("<span class='status-chip'>目前使用者：未知使用者</span>", elem_classes=["message-panel"])
-                        emotion_status = gr.Markdown("<span class='status-chip'>聲音情緒（模型判斷）：未分析</span>", elem_classes=["message-panel"])
-                        confidence_status = gr.Markdown(
-                            "信心度：—", elem_id="identity-confidence", elem_classes=["message-panel"],
-                        )
-                history_view = gr.Chatbot(show_label=False, elem_id="showcase-chat", placeholder="你好，我在這裡陪你聊聊。")
-                history_state = gr.State([])
+                history_picker = gr.Radio(
+                    choices=_history_choices(), label="歷史對話", show_label=False, elem_id="history-list",
+                    interactive=True, buttons=[],
+                )
+                delete_chat = gr.Button("刪除選取對話", elem_id="delete-history")
+                _fragment("links", "sidebar-links")
+            with gr.Column(elem_id="chat-main", min_width=0):
+                gr.HTML(
+                    _companion_header(), elem_id="companion-header",
+                    css_template=COMPANION_HEADER_CSS, apply_default_css=False,
+                    js_on_load=COMPANION_HEADER_JS,
+                )
+                with gr.Row(elem_id="chat-status", elem_classes=["lens"]):
+                    user_status = _reading("目前使用者", UNKNOWN_SPEAKER, "user", "current-user")
+                    emotion_status = _reading("聲音情緒", "未分析", "mood", "current-emotion")
+                    confidence_status = _reading("身分信心度", "—", "id", "identity-confidence")
+                with gr.Column(elem_id="chat-content", min_width=0):
+                    _fragment("welcome", "welcome")
+                    history_view = gr.Chatbot(
+                        label="聊天內容", show_label=False, elem_id="showcase-chat",
+                        buttons=["copy"], height="100%", min_height=0,
+                    )
+                status = gr.Markdown("", elem_id="turn-note")
+                _fragment("feedback", "voice-feedback")
+                with gr.Row(elem_id="input-dock", elem_classes=["lens"]):
+                    upload = gr.File(
+                        file_types=SUPPORTED_AUDIO_UPLOAD_TYPES, type="filepath", show_label=False,
+                        label="上傳音檔", elem_id="upload-input", min_width=0, interactive=True,
+                    )
+                    message = gr.Textbox(
+                        label="輸入訊息", show_label=False, placeholder="輸入訊息…", lines=1,
+                        max_lines=4, elem_id="message-box", container=False, min_width=0,
+                    )
+                    microphone = gr.Audio(
+                        sources=["upload"], type="filepath", show_label=False, elem_id="audio-input",
+                        min_width=0, interactive=True,
+                    )
+                    gr.HTML(BROWSER_RECORDER_HTML, elem_id="browser-recorder", apply_default_css=False, min_width=0)
+                    send = gr.Button("送出", variant="primary", elem_id="send-message", min_width=0)
+                discard = gr.Button("移除音檔", elem_id="discard-file")
+                reply_audio = gr.Audio(type="filepath", format="wav", visible=False, interactive=False)
+                speech_request = gr.State(None)
                 conversation_state = gr.State(None)
                 record_state = gr.State("")
-                with gr.Row(elem_id="input-dock", equal_height=True):
-                    message = gr.Textbox(show_label=False, placeholder="輸入訊息，或使用語音和我聊聊…", lines=1, scale=8)
-                    microphone = gr.Audio(sources=["upload"], type="filepath", show_label=False, elem_id="audio-input", scale=1)
-                    upload = gr.File(file_types=SUPPORTED_AUDIO_UPLOAD_TYPES, type="filepath", show_label=False, elem_id="upload-input", scale=1)
-                    gr.HTML(BROWSER_RECORDER_HTML, elem_id="browser-recorder", scale=1)
-                    send = gr.Button("送出", variant="primary", scale=1, elem_id="send-message")
-                gr.HTML("<span id='voice-input-status' role='status'>點擊麥克風開始錄音。</span>")
-                status = gr.Markdown("", elem_classes=["message-panel"])
-                with gr.Row(elem_classes=["utility-row"]):
-                    clear = gr.Button("清除目前內容", scale=0)
-                reply_audio = gr.Audio(
-                    type="filepath", format="wav", visible=False, interactive=False,
-                )
-                speech_request = gr.State(None)
-                with gr.Accordion("查看這次語音分析與更正", open=False):
-                    transcript = gr.Textbox(label="本次繁體中文轉寫", interactive=False, lines=3)
-                    speaker = gr.Dropdown(choices=[*KNOWN_SPEAKERS, UNKNOWN_SPEAKER], value=UNKNOWN_SPEAKER, label="正確說話者")
-                    emotion = gr.Dropdown(choices=EMOTION_CHOICES, value="calm", label="正確情緒")
-                    correction = gr.Textbox(label="正確逐字稿（可留白）", lines=2)
-                    save = gr.Button("儲存更正並更新模型")
-                    correction_status = gr.Markdown("")
+            with gr.Column(elem_id="analysis-sheet", min_width=0, elem_classes=["lens"]):
+                _fragment("sheet-heading", "sheet-header")
+                scores = gr.HTML(_analysis_view("", "")[0], elem_id="scores", apply_default_css=False)
+                transcript = gr.Textbox(elem_id="transcript-view", label="本次繁體中文轉寫", interactive=False, lines=2, max_lines=5)
+                speaker = gr.Dropdown(choices=[*KNOWN_SPEAKERS, UNKNOWN_SPEAKER], value=UNKNOWN_SPEAKER, label="正確說話者", interactive=True, filterable=False)
+                emotion = gr.Dropdown(choices=EMOTION_CHOICES, value=None, elem_id="edit-emotion", label="正確情緒", interactive=True, filterable=False)
+                correction = gr.Textbox(elem_id="edit-transcript", label="編輯逐字稿", lines=2, max_lines=5, interactive=True)
+                save = gr.Button("儲存更正", variant="primary", elem_id="save-correction", interactive=False)
+                correction_status = gr.Markdown("", elem_id="correction-note")
+                clear = gr.Button("清除目前內容", elem_id="clear-chat")
 
-        refresh_outputs = [history_view, status, user_status, emotion_status, confidence_status, transcript, record_state, conversation_state, speaker, history_picker]
-        history_search.change(_history_update, inputs=[history_search, speaker_filter], outputs=history_picker)
-        speaker_filter.change(_history_update, inputs=[history_search, speaker_filter], outputs=history_picker)
-        new_chat.click(_new_chat, inputs=[history_search, speaker_filter], outputs=refresh_outputs).then(lambda: [], outputs=history_state).then(lambda: (None, None), outputs=[microphone, upload])
-        history_picker.change(_load_chat, inputs=[history_picker, history_search, speaker_filter], outputs=refresh_outputs).then(lambda h: h, inputs=history_view, outputs=history_state)
-        delete_chat.click(_delete_chat, inputs=[conversation_state, history_search, speaker_filter], outputs=refresh_outputs).then(lambda: [], outputs=history_state).then(lambda: (None, None), outputs=[microphone, upload])
-        send_event = send.click(
-            _run_turn, inputs=[message, microphone, upload, history_state, conversation_state, history_search, speaker_filter],
-            outputs=[*refresh_outputs, microphone, upload, speech_request], js=COMPANION_START_JS,
+        refresh = [
+            history_view, status, user_status, emotion_status, confidence_status, transcript,
+            record_state, conversation_state, speaker, history_picker, scores, emotion,
+            correction, correction_status, save,
+        ]
+        filters = [history_search, speaker_filter]
+        attachments = [microphone, upload]
+        gr.on(
+            [history_search.change, speaker_filter.input], _history_selection, inputs=[*filters, conversation_state],
+            outputs=history_picker, show_progress="hidden", trigger_mode="always_last",
         )
-        history_event = send_event.then(lambda h: h, inputs=history_view, outputs=history_state)
-        history_event.success(
-            _play_reply, inputs=speech_request, outputs=[reply_audio, status],
-        ).success(fn=None, inputs=reply_audio, js=COMPANION_SPEECH_JS, queue=False)
-        clear.click(lambda: ([], "", "目前使用者：未知使用者", "聲音情緒（模型判斷）：未分析", "信心度：—", "尚未分析語音。", "", None, UNKNOWN_SPEAKER, gr.update(value=None)), outputs=refresh_outputs).then(lambda: [], outputs=history_state).then(lambda: (None, None), outputs=[microphone, upload])
-        for action in (new_chat, delete_chat, clear):
-            action.click(fn=None, js=COMPANION_RESET_JS, queue=False)
-        history_picker.input(fn=None, js=COMPANION_RESET_JS, queue=False)
-        save.click(_save_combined_correction, inputs=[record_state, speaker, emotion, correction], outputs=[correction_status, user_status, emotion_status, transcript])
+        # Only a manual selection should load another conversation. Refreshing choices
+        # on send/search must not trigger a second load or reset the current turn.
+        for action, method, handler, inputs in (
+            (new_chat, "click", _new_chat, filters),
+            (history_picker, "input", _load_chat, [history_picker, *filters]),
+            (delete_chat, "click", _delete_chat, [history_picker, *filters]),
+            (clear, "click", _new_chat, filters),
+        ):
+            event = getattr(action, method)
+            event(_present(handler), inputs=inputs, outputs=refresh, show_progress="hidden").success(
+                lambda: (None, None, ""), outputs=[*attachments, message], queue=False, show_progress="hidden",
+            )
+            event(fn=None, js=COMPANION_RESET_JS, queue=False)
+        discard.click(lambda: (None, None), outputs=attachments, queue=False, show_progress="hidden")
+        for source in attachments:
+            source.change(fn=None, inputs=source, js=_attachment_js(source.elem_id), queue=False)
+        send_event = send.click(
+            _present(_run_turn), inputs=[message, *attachments, history_view, conversation_state, *filters],
+            outputs=[*refresh, *attachments, speech_request], js=COMPANION_START_JS, show_progress="hidden",
+        )
+        send_event.success(fn=None, inputs=status, js=TURN_DONE_JS, queue=False)
+        playback = send_event.success(
+            _play_reply, inputs=speech_request, outputs=[reply_audio, status], show_progress="hidden",
+        )
+        playback.success(fn=None, inputs=reply_audio, js=COMPANION_SPEECH_JS, queue=False)
+        for event in (send_event, playback):
+            event.failure(fn=None, js=COMPANION_RESET_JS, queue=False)
+        save.click(
+            _save_turn_and_refresh, inputs=[record_state, speaker, emotion, correction, conversation_state, *filters],
+            outputs=[correction_status, user_status, emotion_status, confidence_status, transcript,
+                     history_view, history_picker, scores, correction, save],
+            show_progress="hidden", concurrency_id="review-recording",
+        )
     return demo

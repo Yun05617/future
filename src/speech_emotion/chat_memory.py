@@ -147,6 +147,38 @@ class ConversationStore:
         return conversation
 
     @staticmethod
+    def apply_voice_edit(conversation, record_id, speaker, emotion, transcript):
+        """Match by recording ID. Never replace a separately typed user prompt."""
+        turns = conversation.voice_turns
+        index = next((i for i, t in enumerate(turns) if t.get("record_id") == record_id), None)
+        if not record_id or index is None:
+            return False
+        turn = turns[index]
+        previous = turn.get("transcript")
+        if transcript and transcript != previous:
+            users = [m for m in conversation.messages if m.get("role") == "user"]
+            matches = [m for m in users if m.get("content") == previous]
+            target = users[index] if len(users) == len(turns) else matches[0] if len(matches) == 1 else None
+            if target and target.get("content") == previous:
+                target["content"] = transcript
+                if target is users[0]:
+                    conversation.title = _truncate(transcript, 24)
+                if target is users[-1]:
+                    conversation.summary = _truncate(transcript, 80)
+            turn["transcript"] = transcript
+        turn["emotion"] = emotion
+        if index == len(turns) - 1:
+            conversation.speaker = speaker
+        return True
+
+    def correct_voice_turn(self, conversation_id, record_id, speaker, emotion, transcript):
+        conversations = self._read()
+        chat = next((c for c in conversations if c.id == conversation_id), None)
+        if not chat or not self.apply_voice_edit(chat, record_id, speaker, emotion, transcript):
+            raise ValueError("找不到對應的語音對話。")
+        self._write(conversations)
+
+    @staticmethod
     def _searchable(conversation: Conversation) -> str:
         transcript = " ".join(str(turn.get("transcript") or "") for turn in conversation.voice_turns)
         messages = " ".join(item.get("content", "") for item in conversation.messages)

@@ -27,12 +27,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not update pip.' }
 & $venvPython -m pip install -r (Join-Path $root 'requirements.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 
-if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -and !(Test-Path -LiteralPath (Join-Path $root 'tools\ffmpeg.exe'))) {
     Write-Warning 'Install FFmpeg and add its bin directory to PATH before recording audio.'
 }
 if (!(Get-Command ollama -ErrorAction SilentlyContinue)) {
     Write-Warning 'Install and start Ollama before using chat replies.'
 }
+Copy-Item -LiteralPath (Join-Path $root 'requirements.txt') -Destination (Join-Path $root '.venv\.requirements-installed') -Force
 Write-Host 'Python dependencies installed.'
 Write-Host 'Next: ollama pull gemma4:12b'
 Write-Host 'Then run start_windows.bat. See README.md for enrollment and training.'

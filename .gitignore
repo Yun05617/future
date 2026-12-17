@@ -1,5 +1,6 @@
 # Local Python environments and build output
 .venv/
+.venv-macos/
 venv/
 __pycache__/
 *.py[cod]
@@ -77,21 +78,17 @@ desktop.ini
 .idea/
 .vscode/
 
-# Team handoff: training samples and learned models are intentionally included.
-!data/raw/**
-!data/processed/**
-!models/**
-!workspace/
-!workspace/**
+# Only the runtime classifiers and Windows converter are distributed.
+!models/personal_demo.joblib
 !tools/ffmpeg.exe
-
-# Conversations and regenerated state are still excluded.
-workspace/01_原始音檔/自動留存/
-workspace/04_中文語音轉文字/
-workspace/05_完整分析紀錄/
-workspace/06_聊天整合/
-workspace/聊天紀錄/
+!workspace/
+workspace/*
+!workspace/03_語音身分辨識/
+workspace/03_語音身分辨識/*
+!workspace/03_語音身分辨識/learned_identity.npz
 專題研究/
 offline-models/
 handoff-manifest.json
 *.lock
+!data/raw/.gitkeep
+!data/processed/.gitkeep

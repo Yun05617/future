@@ -84,8 +84,9 @@ def _voice_input(
 
 def _status_for(analysis: CombinedAnalysis) -> tuple[str, str]:
     speaker = analysis.identity.speaker if analysis.identity else UNKNOWN_SPEAKER
-    emotion = (analysis.emotion or {}).get("emotion")
-    return f"目前使用者：{speaker}", f"聲音情緒（模型判斷）：{emotion_tendency_text(emotion)}"
+    emotion = analysis.emotion or {}
+    tendency = emotion_tendency_text(emotion.get("emotion"), emotion.get("scores"))
+    return f"目前使用者：{speaker}", f"聲音情緒（模型判斷）：{tendency}"
 
 
 def run_showcase_chat_turn(
@@ -111,8 +112,8 @@ def run_showcase_chat_turn(
             return ShowcaseChatResult(
                 history=previous_history,
                 analysis=analysis,
-                user_status="目前使用者：未知使用者",
-                emotion_status="聲音情緒（模型判斷）：未分析",
+                user_status=_status_for(analysis)[0],
+                emotion_status=_status_for(analysis)[1],
                 greeting_added=False,
                 conversation_id=conversation_id,
                 error=analysis.message or "語音分析失敗，請再試一次。",

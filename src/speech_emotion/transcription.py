@@ -6,6 +6,8 @@ from pathlib import Path
 from time import perf_counter
 from typing import Protocol
 
+import numpy as np
+
 from speech_emotion.workspace import ProjectWorkspace
 from speech_emotion.traditional_chinese import TraditionalChineseError, to_traditional_chinese
 
@@ -157,6 +159,34 @@ def save_transcript_correction(
     return result
 
 
+_UNCLEAR = "這段錄音沒有聽清楚，請確認麥克風、靠近一點再錄一次，或直接輸入文字。"
+
+
+def _prepare_speech(samples: np.ndarray) -> np.ndarray:
+    """Adjust only the ASR copy. Limit gain on quiet clips to avoid amplifying noise."""
+    peak = float(np.max(np.abs(samples), initial=0.0))
+    if not np.isfinite(peak) or peak < 1e-4:
+        raise TranscriptError(_UNCLEAR)
+    # Never attenuate a full-volume recording or hard-clip its transients.
+    gain = min(16.0, max(1.0, 0.65 / peak))
+    return samples * gain
+
+
+def _speech_text(result: dict) -> str:
+    # Whisper reports these diagnostics per decoding window. Silence may
+    # still yield a very confident caption, even with deterministic decoding.
+    text = "".join(
+        segment["text"]
+        for segment in result["segments"]
+        if segment["no_speech_prob"] < 0.65
+        and segment["avg_logprob"] >= -1.30
+        and segment["compression_ratio"] <= 2.4
+    ).strip()
+    if not text:
+        raise TranscriptError(_UNCLEAR)
+    return text
+
+
 class OpenAIWhisperTranscriber:
     """Lazy local OpenAI Whisper adapter fixed to Chinese transcription."""
 
@@ -177,7 +207,15 @@ class OpenAIWhisperTranscriber:
                     "Whisper 模型尚未下載完成或無法載入，請確認網路與模型快取後再試"
                 ) from error
         try:
-            result = self._model.transcribe(str(audio_path), language="zh", fp16=False)
+            audio = _prepare_speech(whisper.load_audio(str(audio_path)))
+            # Avoid Whisper's default retries at increasing temperatures, which
+            # produced invented phrases on low-level microphone recordings.
+            result = self._model.transcribe(
+                audio, language="zh", task="transcribe", fp16=False,
+                temperature=0.0, beam_size=3, condition_on_previous_text=False,
+            )
+            return _speech_text(result)
+        except TranscriptError:
+            raise
         except Exception as error:
             raise TranscriptError("Whisper 中文轉寫失敗，請確認音檔可正常播放") from error
-        return str(result.get("text", ""))

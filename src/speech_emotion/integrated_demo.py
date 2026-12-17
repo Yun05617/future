@@ -10,7 +10,7 @@ from typing import Protocol
 
 from speech_emotion.audio import AudioValidationError, denoise_and_normalize_audio
 from speech_emotion.speaker_identity import IdentityResult, KNOWN_SPEAKERS, UNKNOWN_SPEAKER
-from speech_emotion.transcription import TranscriptResult, character_error_rate, transcribe_chinese
+from speech_emotion.transcription import TranscriptError, TranscriptResult, character_error_rate, transcribe_chinese
 from speech_emotion.workspace import ArchivedAudio, ProjectWorkspace, WorkspaceError
 
 
@@ -106,25 +106,31 @@ def analyse_recording(
     workspace: ProjectWorkspace,
     services: AnalysisServices,
 ) -> CombinedAnalysis:
-    """Archive first, then run all local analysers on one denoised derivative."""
+    """Archive audio and run each local analyser on its expected input."""
     started = perf_counter()
     archived: ArchivedAudio = workspace.archive_input(source, source_kind)
     try:
         processed = denoise_and_normalize_audio(
             archived.original_path, _processed_path(workspace, archived.record_id)
         )
-        # These three analysers read the same denoised file and do not depend on
-        # one another. Running them together removes the sum of their cold-start
-        # latencies from a voice turn (the local models remain fully offline).
+        # Keep the denoiser used for voice matching out of ASR. Its fixed noise
+        # floor can remove quiet consonants before Whisper decodes the clip.
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="voice-analysis") as pool:
             identity_future = pool.submit(services.identity.identify, processed)
-            emotion_future = pool.submit(services.emotion.predict, processed)
+            emotion_future = pool.submit(services.emotion.predict, archived.original_path)
             transcript_future = pool.submit(
-                transcribe_chinese, processed, archived.record_id, workspace, services.transcriber
+                transcribe_chinese, archived.original_path, archived.record_id, workspace, services.transcriber
             )
             identity = identity_future.result()
             emotion = emotion_future.result()
-            transcript = transcript_future.result()
+            try:
+                transcript = transcript_future.result()
+                transcript_error = None
+            except TranscriptError as error:
+                # Retain the independent measurements, but do not send an
+                # untrustworthy transcript to the chat model.
+                transcript = None
+                transcript_error = str(error)
         result = CombinedAnalysis(
             archived.record_id,
             archived.original_path,
@@ -133,7 +139,8 @@ def analyse_recording(
             emotion,
             transcript,
             float((perf_counter() - started) * 1000),
-            "ok",
+            "ok" if transcript is not None else "error",
+            transcript_error,
         )
     except (AudioValidationError, WorkspaceError, ValueError) as error:
         result = CombinedAnalysis(
@@ -196,7 +203,7 @@ def correct_combined_analysis(
         support_threshold=identity_data.get("support_threshold"),
     )
     original_text = str(transcript_data["original_text"])
-    corrected_text = transcript.strip() if transcript is not None and transcript.strip() else None
+    corrected_text = (transcript or "").strip() or transcript_data.get("corrected_text")
     corrected_transcript = TranscriptResult(
         record_id,
         original_text,
@@ -206,7 +213,10 @@ def correct_combined_analysis(
         transcript_data.get("traditional_text"),
     )
     updated_emotion = dict(payload.get("emotion") or {})
-    if emotion is not None:
+    if final_speaker != identity_data["speaker"]:
+        updated_emotion["speaker_corrected"] = True
+    if emotion is not None and emotion != updated_emotion.get("emotion"):
+        updated_emotion.setdefault("model_emotion", updated_emotion.get("emotion"))
         updated_emotion["emotion"] = emotion
     result = CombinedAnalysis(
         record_id,

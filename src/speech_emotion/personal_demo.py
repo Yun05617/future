@@ -1,5 +1,6 @@
 """Recording storage and training for the local personal emotion model."""
 
+from collections import Counter
 import json
 from pathlib import Path
 import shutil
@@ -21,7 +22,7 @@ from speech_emotion.emotion_labels import (
     emotion_label_text,
 )
 from speech_emotion.features import XLSR_MODEL_ID
-from speech_emotion.training import features_for_path
+from speech_emotion.training import calibrated_emotion_classifier, features_for_path
 
 
 STORED_LABELS = (*PERSONAL_LABELS, LEGACY_ANGER_LABEL)
@@ -275,10 +276,19 @@ def train_personal_demo(recordings_root: Path, model_path: Path) -> dict[str, ob
     feature_map = _features_for_paths(train_paths + test_paths, recordings_root)
     train_features = pd.DataFrame([feature_map[path] for path in train_paths])
     test_features = pd.DataFrame([feature_map[path] for path in test_paths])
-    pipeline = make_pipeline(
-        StandardScaler(),
-        LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42),
-    )
+    calibration_folds = min(3, min(Counter(train_labels).values()))
+    if calibration_folds >= 2:
+        pipeline = calibrated_emotion_classifier(
+            cost=12.0, gamma=0.0005, folds=calibration_folds, ensemble=True,
+        )
+        model_version = "personal-four-emotion-svm-v2" if "sad" in paths_by_label else "personal-three-emotion-svm-v2"
+    else:
+        # A newly created dataset can have one training clip per label.
+        pipeline = make_pipeline(
+            StandardScaler(),
+            LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42),
+        )
+        model_version = "personal-four-emotion-v1" if "sad" in paths_by_label else "personal-three-emotion-v2"
     pipeline.fit(train_features, train_labels)
     predictions = pipeline.predict(test_features)
 
@@ -296,9 +306,8 @@ def train_personal_demo(recordings_root: Path, model_path: Path) -> dict[str, ob
         "pipeline": pipeline,
         "feature_names": list(train_features.columns),
         "labels": list(pipeline.classes_),
-        "model_version": (
-            "personal-four-emotion-v1" if "sad" in paths_by_label else "personal-three-emotion-v2"
-        ),
+        "model_version": model_version,
+        "metrics": metrics,
         "split_paths": {
             "train": [str(path) for path in train_paths],
             "test": [str(path) for path in test_paths],
