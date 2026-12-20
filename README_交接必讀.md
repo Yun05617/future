@@ -10,6 +10,8 @@
 
 ## 檔案與訓練
 
-情緒分類器為 `models/personal_demo.joblib`，身分分類器為 `workspace/03_語音身分辨識/learned_identity.npz`。這兩個檔案已隨本版提供，請勿從舊資料夾搬回舊模型或虛擬環境。
+V3 使用 `offline-models/emotion-v3/four_v3.npz`，首次啟動會自動下載約 661 MB 的編碼器並檢查 SHA-256。確認視窗顯示 `Emotion V3 encoder verified.`。下載中斷時請重新啟動。要測試已訓練好的 V3，請直接錄音，無須按訓練。自行重訓 V3 需要另外準備個人錄音及 `training_reference.npz`，缺少參考特徵而重訓個人模型會切換至 V2。
+
+配套的 V2 分類器為 `models/personal_demo.joblib`，身分分類器為 `workspace/03_語音身分辨識/learned_identity.npz`。這兩個檔案已隨本版提供，請勿從舊資料夾搬回舊模型或虛擬環境。
 
 ZIP 供啟動與推論使用，未附原始訓練集、對話、Python 環境、預訓練模型快取與 Ollama 權重。需要完整重訓時請另外備妥經授權的訓練集並備份現有分類器。Git 的既有歷史資料與下載 ZIP 的內容可能不同。

@@ -216,6 +216,12 @@ def format_training(result: dict[str, object]) -> str:
 
 
 def _training_scope_note(result: dict[str, object]) -> str:
+    if result.get("research_fallback"):
+        return "\n\n研究模型更新失敗，已保留本次個人模型，請檢查訓練紀錄。"
+    if result.get("research_version"):
+        return f"\n\n已更新 V3 四類研究模型，另使用 {result['research_reference_count']} 筆英文訓練資料。"
+    if result.get("research_missing_reference"):
+        return "\n\n已更新個人模型並切換到 V2。重新訓練 V3 需要另備 training_reference.npz。"
     labels = result.get("trained_labels")
     if not isinstance(labels, list):
         return ""

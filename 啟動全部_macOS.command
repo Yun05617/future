@@ -77,6 +77,8 @@ if [ ! -f "$STAMP" ] || ! cmp -s requirements.txt "$STAMP"; then
     cp requirements.txt "$STAMP"
 fi
 
+"$PYTHON" scripts/prepare_emotion_v3.py
+
 # Windows 的 ffmpeg.exe 不能在 Mac 執行；使用已安裝的原生版本，
 # 或 requirements.txt 已包含的 imageio-ffmpeg 所附 macOS 執行檔。
 if ! command -v ffmpeg >/dev/null 2>&1; then

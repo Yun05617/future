@@ -335,6 +335,13 @@ def train_personal_demo(recordings_root: Path, model_path: Path) -> dict[str, ob
         + "\n",
         encoding="utf-8",
     )
+    try:
+        from speech_emotion.research_emotion import refresh
+        metrics.update(refresh(model_path, train_paths, train_labels, test_paths, test_labels))
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("Optional research retraining failed")
+        metrics["research_fallback"] = True
     return metrics
 
 
@@ -389,6 +396,23 @@ def predict_personal_demo(audio_path: Path, model_path: Path) -> dict[str, objec
     """Score the labels present in the current or legacy model."""
     started = perf_counter()
     try:
+        from speech_emotion.research_emotion import VERSION, try_predict
+        try:
+            research_scores = try_predict(audio_path, model_path)
+        except AudioValidationError:
+            raise
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Research classifier unavailable, using personal model")
+            research_scores = None
+        if research_scores is not None:
+            return {
+                "status": "ok",
+                "emotion": max(research_scores, key=research_scores.get),
+                "scores": research_scores,
+                "latency_ms": float((perf_counter() - started) * 1000),
+                "model_version": VERSION,
+            }
         artifact = joblib.load(model_path)
         pipeline = artifact["pipeline"]
         feature_names = artifact["feature_names"]

@@ -18,7 +18,8 @@ def fingerprint(path):
 
 def verify(root):
     hashes = json.loads((root / MANIFEST).read_text(encoding="utf-8"))["sha256"]
-    if not hashes or not {"models/personal_demo.joblib", "workspace/03_語音身分辨識/learned_identity.npz",
+    if not hashes or not {"offline-models/emotion-v3/four_v3.npz", "offline-models/emotion-v3/aud/config.json",
+                          "scripts/prepare_emotion_v3.py", "models/personal_demo.joblib", "workspace/03_語音身分辨識/learned_identity.npz",
                           "tools/ffmpeg.exe", "scripts/run_competition_demo.py"} <= hashes.keys():
         raise ValueError("Incomplete manifest")
     errors = []

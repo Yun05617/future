@@ -21,6 +21,11 @@ if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -and
     throw 'FFmpeg is missing. Add its bin directory to PATH or read tools/README.md.'
 }
 
+if ($Mode -ne 'augmentation') {
+    & $python (Join-Path $root 'scripts/prepare_emotion_v3.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Emotion V3 setup did not complete.' }
+}
+
 $ports = switch ($Mode) {
     'all' { 7860; 7862; 7876 }
     'showcase' { 7862 }
